@@ -13,6 +13,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
+from openings_book import EXTRA_OPENINGS, start_lichess_loader
 
 # ---------------------------------------------------------------------------
 # W Chess — Native Stockfish 19 NNUE Game Review & Branch Eval Server
@@ -173,6 +174,11 @@ OPENINGS: List[Tuple[str, str]] = [
     ("e2e4 e7e5", "King's Pawn Game"),
     ("d2d4 d7d5", "Queen's Pawn Game"),
 ]
+_existing_uci = {m for m, _ in OPENINGS}
+for _uci, _name in EXTRA_OPENINGS:
+    if _uci not in _existing_uci:
+        OPENINGS.append((_uci, _name))
+        _existing_uci.add(_uci)
 
 # ---------------------------------------------------------------------------
 # FastAPI App + Persistent Stockfish Manager
@@ -231,7 +237,6 @@ async def ensure_engine() -> chess.engine.UciProtocol:
         await engine_instance.configure(opts)
     return engine_instance
 
-
 @app.on_event("startup")
 async def on_startup():
     global http_client
@@ -244,7 +249,7 @@ async def on_startup():
             await ensure_engine()
         except Exception as exc:
             print(f"[startup] engine init warning: {exc}")
-
+    start_lichess_loader(OPENINGS)
 
 @app.on_event("shutdown")
 async def on_shutdown():
@@ -268,8 +273,8 @@ def detect_opening(moves: List[str]) -> str:
     joined = " ".join(moves)
     best_name = ""
     best_len = 0
-    for prefix, name in OPENINGS:
-        if joined.startswith(prefix) and len(prefix) > best_len:
+    for prefix, name in list(OPENINGS):
+        if (joined == prefix or joined.startswith(prefix + " ")) and len(prefix) > best_len:
             best_name = name
             best_len = len(prefix)
     return best_name
@@ -886,6 +891,7 @@ async def health():
         "threads": ENGINE_THREADS,
         "hashMb": ENGINE_HASH_MB,
         "uptimeSec": int(time.time() - START_TIME),
+        "openingsLoaded": len(OPENINGS),
         **STATS,
     }
 
