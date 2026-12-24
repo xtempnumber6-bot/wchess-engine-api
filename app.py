@@ -4,7 +4,8 @@ import math
 import os
 import shutil
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from collections import OrderedDict
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import chess
 import chess.engine
@@ -13,19 +14,28 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
+
 from openings_book import EXTRA_OPENINGS, start_lichess_loader
 
 # ---------------------------------------------------------------------------
-# W Chess — Native Stockfish 19 NNUE Game Review & Branch Eval Server
-# Designed for Render Free Tier (512 MB RAM, 0.1 CPU) with Lichess Cloud Eval
-# Hybrid + MultiPV=2 + SEE Net-Sacrifice Brilliant Detector + Lichess Harmonic
-# Volatility-Weighted Accuracy.
+# W Chess — Native Stockfish 19 NNUE Game Review & Branch Eval Server (v2.0)
+# Designed for Render Free Tier (512 MB RAM, 0.1 CPU):
+#   - 2-Pass Adaptive Search (fast depth-11 sweep + deep sniper on turning points)
+#   - In-Memory LRU FEN Transposition Cache (zero external deps, ~2-4 MB RAM)
+#   - 7-Piece Syzygy Endgame Tablebase API (tablebase.lichess.ovh) + fallback
+#   - Lichess Cloud Eval Hybrid + 4,000+ ECO Opening Book (exact book-ply match)
+#   - 6-Gate PV-Verified SEE Brilliant Detector
+#   - Clean SAN Coach Messages & SAN Principal Variations
+#   - 3-Fold Repetition & 50-Move Rule Awareness + Exact Promotion Matching
+#   - Elo-Anchored, Complexity-Adjusted Game Rating + Lichess Harmonic Accuracy
 # ---------------------------------------------------------------------------
 
 STOCKFISH_PATH = os.environ.get("STOCKFISH_PATH") or shutil.which("stockfish") or "/usr/local/bin/stockfish"
 ENGINE_THREADS = int(os.environ.get("SF_THREADS", "1"))
 ENGINE_HASH_MB = int(os.environ.get("SF_HASH_MB", "32"))
 USE_LICHESS_CLOUD = os.environ.get("USE_LICHESS_CLOUD", "1") == "1"
+USE_SYZYGY = os.environ.get("USE_SYZYGY", "1") == "1"
+FEN_CACHE_MAX = int(os.environ.get("FEN_CACHE_MAX", "2500"))
 
 PIECE_VAL = {
     chess.PAWN: 1,
@@ -174,6 +184,7 @@ OPENINGS: List[Tuple[str, str]] = [
     ("e2e4 e7e5", "King's Pawn Game"),
     ("d2d4 d7d5", "Queen's Pawn Game"),
 ]
+
 _existing_uci = {m for m, _ in OPENINGS}
 for _uci, _name in EXTRA_OPENINGS:
     if _uci not in _existing_uci:
@@ -181,10 +192,10 @@ for _uci, _name in EXTRA_OPENINGS:
         _existing_uci.add(_uci)
 
 # ---------------------------------------------------------------------------
-# FastAPI App + Persistent Stockfish Manager
+# FastAPI App + Persistent Stockfish Manager + In-Memory LRU FEN Cache
 # ---------------------------------------------------------------------------
 
-app = FastAPI(title="W Chess Stockfish Engine API", version="1.0.0")
+app = FastAPI(title="W Chess Stockfish Engine API", version="2.0.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -198,6 +209,8 @@ STATS = {
     "totalGamesAnalyzed": 0,
     "totalBranchEvals": 0,
     "cloudHits": 0,
+    "syzygyHits": 0,
+    "cacheHits": 0,
     "engineEvals": 0,
     "queueWaiting": 0,
 }
@@ -207,6 +220,75 @@ engine_transport = None
 engine_instance: Optional[chess.engine.UciProtocol] = None
 engine_name = "Stockfish"
 http_client: Optional[httpx.AsyncClient] = None
+
+# Bounded LRU cache: epd_key -> evaluation dict (~2-4 MB max at 2,500 entries)
+fen_cache: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+
+
+def board_epd_key(board: chess.Board) -> str:
+    """Position key ignoring halfmove/fullmove counters so transpositions hit cache."""
+    parts = board.fen().split(" ")
+    return " ".join(parts[:4])
+
+
+def can_use_position_cache(board: chess.Board) -> bool:
+    """Bypass transposition cache when near 50-move or repetition draw."""
+    if board.halfmove_clock >= 80:
+        return False
+    if board.move_stack and board.is_repetition(2):
+        return False
+    return True
+
+
+def cache_get(board: chess.Board, min_depth: int, need_second: bool) -> Optional[Dict[str, Any]]:
+    if not can_use_position_cache(board):
+        return None
+    key = board_epd_key(board)
+    entry = fen_cache.get(key)
+    if entry is None:
+        return None
+    if entry.get("depth", 0) < min_depth:
+        return None
+    if need_second and not entry.get("hasMultiPv", False):
+        if board.legal_moves.count() > 1:
+            return None
+    fen_cache.move_to_end(key)
+    STATS["cacheHits"] += 1
+    out = dict(entry)
+    out["source"] = "cache"
+    return out
+
+
+def cache_put(board: chess.Board, ev: Dict[str, Any], has_multi_pv: bool) -> None:
+    if not can_use_position_cache(board):
+        return
+    if ev.get("source") == "terminal":
+        return
+    key = board_epd_key(board)
+    prev = fen_cache.get(key)
+    if prev is not None:
+        prev_d = prev.get("depth", 0)
+        new_d = ev.get("depth", 0)
+        prev_mpv = prev.get("hasMultiPv", False)
+        # Never let a MultiPV=1 entry degrade a MultiPV=2 entry, or shallower overwrite deeper
+        if prev_mpv and not has_multi_pv:
+            return
+        if prev_d > new_d and (prev_mpv or not has_multi_pv):
+            return
+    stored = {
+        "whiteCp": ev["whiteCp"],
+        "whiteMate": ev["whiteMate"],
+        "bestMove": ev.get("bestMove", ""),
+        "pv": ev.get("pv", ""),
+        "secondCp": ev.get("secondCp"),
+        "secondMate": ev.get("secondMate"),
+        "depth": ev.get("depth", 0),
+        "hasMultiPv": has_multi_pv,
+    }
+    fen_cache[key] = stored
+    fen_cache.move_to_end(key)
+    while len(fen_cache) > FEN_CACHE_MAX:
+        fen_cache.popitem(last=False)
 
 
 async def ensure_engine() -> chess.engine.UciProtocol:
@@ -237,12 +319,13 @@ async def ensure_engine() -> chess.engine.UciProtocol:
         await engine_instance.configure(opts)
     return engine_instance
 
+
 @app.on_event("startup")
 async def on_startup():
     global http_client
     http_client = httpx.AsyncClient(
-        timeout=httpx.Timeout(1.6, connect=1.0),
-        headers={"User-Agent": "WChess-Engine-API/1.0"},
+        timeout=httpx.Timeout(1.4, connect=0.9),
+        headers={"User-Agent": "WChess-Engine-API/2.0"},
     )
     async with engine_lock:
         try:
@@ -250,6 +333,7 @@ async def on_startup():
         except Exception as exc:
             print(f"[startup] engine init warning: {exc}")
     start_lichess_loader(OPENINGS)
+
 
 @app.on_event("shutdown")
 async def on_shutdown():
@@ -266,18 +350,51 @@ async def on_shutdown():
 
 
 # ---------------------------------------------------------------------------
-# Chess Evaluation & Classification Math (Lichess + Chess.com MultiPV/SEE)
+# Chess Notation, Terminal Checks, Opening Book & Evaluation Math
 # ---------------------------------------------------------------------------
 
-def detect_opening(moves: List[str]) -> str:
+def detect_opening(moves: List[str]) -> Tuple[str, int]:
+    """Returns (opening_name, matched_ply_count) for exact book-move boundaries."""
     joined = " ".join(moves)
     best_name = ""
     best_len = 0
+    best_plies = 0
     for prefix, name in list(OPENINGS):
         if (joined == prefix or joined.startswith(prefix + " ")) and len(prefix) > best_len:
             best_name = name
             best_len = len(prefix)
-    return best_name
+            best_plies = len(prefix.split(" "))
+    return best_name, best_plies
+
+
+def uci_to_san(board: chess.Board, uci: str) -> str:
+    if not uci:
+        return ""
+    try:
+        mv = chess.Move.from_uci(uci.strip())
+        if mv in board.legal_moves:
+            return board.san(mv)
+    except Exception:
+        pass
+    return uci
+
+
+def pv_uci_to_san(board: chess.Board, pv_uci: str, max_moves: int = 8) -> str:
+    """Convert space-separated UCI PV into clean SAN moves for UI display."""
+    if not pv_uci:
+        return ""
+    sim = board.copy(stack=False)
+    sans: List[str] = []
+    for tok in pv_uci.split()[:max_moves]:
+        try:
+            mv = chess.Move.from_uci(tok)
+            if mv not in sim.legal_moves:
+                break
+            sans.append(sim.san(mv))
+            sim.push(mv)
+        except Exception:
+            break
+    return " ".join(sans)
 
 
 def win_prob_white(cp: Optional[int], mate: Optional[int]) -> float:
@@ -310,6 +427,43 @@ def board_material(board: chess.Board) -> Tuple[int, int]:
     return w, b
 
 
+def piece_count(board: chess.Board) -> int:
+    return bin(board.occupied).count("1")
+
+
+def check_terminal_board(board: chess.Board, depth: int = 0) -> Optional[Dict[str, Any]]:
+    """Fast terminal check before Cloud / Syzygy / Stockfish (includes 3-fold & 50-move)."""
+    if board.is_checkmate():
+        w_won = board.turn == chess.BLACK
+        return {
+            "whiteCp": 9999 if w_won else -9999,
+            "whiteMate": 0,
+            "bestMove": "",
+            "pv": "",
+            "secondCp": None,
+            "secondMate": None,
+            "depth": depth,
+            "source": "terminal",
+        }
+    if (
+        board.is_stalemate()
+        or board.is_insufficient_material()
+        or board.is_fifty_moves()
+        or (bool(board.move_stack) and board.is_repetition(3))
+    ):
+        return {
+            "whiteCp": 0,
+            "whiteMate": None,
+            "bestMove": "",
+            "pv": "",
+            "secondCp": None,
+            "secondMate": None,
+            "depth": depth,
+            "source": "terminal",
+        }
+    return None
+
+
 def see_capture_gain(board: chess.Board, sq: chess.Square, attacker_color: chess.Color) -> int:
     """
     Static Exchange Evaluation (SEE) on `sq` if `attacker_color` initiates a capture.
@@ -329,7 +483,6 @@ def see_capture_gain(board: chess.Board, sq: chess.Square, attacker_color: chess
         if not attackers:
             break
 
-        # Pick least valuable legal attacker on sq
         chosen_move = None
         chosen_val = 999
         for from_sq in attackers:
@@ -339,7 +492,6 @@ def see_capture_gain(board: chess.Board, sq: chess.Square, attacker_color: chess
             pv = PIECE_VAL.get(p.piece_type, 0)
             if pv >= chosen_val:
                 continue
-            # Handle promotion if pawn reaches back rank
             promo = None
             if p.piece_type == chess.PAWN and chess.square_rank(sq) in (0, 7):
                 promo = chess.QUEEN
@@ -355,18 +507,35 @@ def see_capture_gain(board: chess.Board, sq: chess.Square, attacker_color: chess
         cur_victim_val = chosen_val
         sim.push(chosen_move)
 
-        # If King took and opponent can still capture, king capture wouldn't be legal anyway
         if len(gains) >= 12:
             break
 
     if not gains:
         return 0
 
-    # Minimax backwards through the exchange sequence
     for i in range(len(gains) - 2, -1, -1):
         gains[i] = max(0, gains[i] - gains[i + 1])
 
     return max(0, gains[0])
+
+
+def find_best_enemy_capture(board_after: chess.Board, sac_sq: chess.Square) -> Optional[chess.Move]:
+    """Find enemy's least-valuable legal capture on `sac_sq` to test sacrifice acceptance."""
+    best_mv = None
+    best_val = 999
+    for mv in board_after.legal_moves:
+        if mv.to_square != sac_sq:
+            continue
+        p = board_after.piece_at(mv.from_square)
+        if p is None:
+            continue
+        if mv.promotion is not None and mv.promotion != chess.QUEEN:
+            continue
+        pv = PIECE_VAL.get(p.piece_type, 0)
+        if pv < best_val:
+            best_val = pv
+            best_mv = mv
+    return best_mv
 
 
 def compute_lichess_accuracy(
@@ -390,7 +559,6 @@ def compute_lichess_accuracy(
     harm_denom = 0.0
 
     for ply, acc in side_entries:
-        # Window around ply for volatility (standard deviation of White win%)
         start = max(0, ply - win_size // 2)
         end = min(total_pos, start + win_size)
         window = win_probs_white[start:end]
@@ -411,7 +579,49 @@ def compute_lichess_accuracy(
     return round(max(0.0, min(100.0, final_acc)), 1)
 
 
-def is_true_brilliant_sacrifice(
+def compute_game_complexity(
+    win_probs_white: List[float],
+    second_gaps: List[float],
+    total_plies: int,
+) -> float:
+    """Estimate position sharpness / complexity in [0.0, 1.0] for realistic Game Rating."""
+    if total_plies <= 2 or len(win_probs_white) < 3:
+        return 0.35
+    swings = [abs(win_probs_white[i + 1] - win_probs_white[i]) for i in range(len(win_probs_white) - 1)]
+    avg_swing = sum(swings) / len(swings)
+    sharp_moves = sum(1 for g in second_gaps if g >= 10.0)
+    sharp_ratio = sharp_moves / max(1, len(second_gaps))
+    len_factor = min(1.0, total_plies / 40.0)
+    raw = 0.45 * min(1.0, avg_swing / 12.0) + 0.35 * min(1.0, sharp_ratio * 2.2) + 0.20 * len_factor
+    return round(max(0.15, min(1.0, raw)), 3)
+
+
+def estimate_game_elo(
+    acc: float,
+    complexity: float,
+    total_plies: int,
+    player_rating: Optional[int],
+    opponent_rating: Optional[int],
+) -> int:
+    """Elo-anchored + complexity-adjusted Game Rating (with graceful fallback when ratings omitted)."""
+    raw_elo = 450.0 + 2350.0 * ((max(0.0, min(100.0, acc)) / 100.0) ** 1.85)
+
+    # Complexity adjustment: high sharpness rewards accuracy; trivial short games deflate over-high ratings
+    comp_adj = (complexity - 0.50) * 180.0
+    if total_plies < 24 and acc > 82.0:
+        comp_adj -= (24 - total_plies) * 4.5
+
+    if player_rating and opponent_rating and player_rating >= 300 and opponent_rating >= 300:
+        avg_elo = max(400.0, min(3000.0, 0.5 * (player_rating + opponent_rating)))
+        anchored = avg_elo + (acc - 75.0) * 18.0 + comp_adj
+        anchored = max(avg_elo - 450.0, min(avg_elo + 550.0, anchored))
+        blended = 0.55 * anchored + 0.45 * (raw_elo + comp_adj * 0.5)
+        return max(400, min(3000, round(blended)))
+
+    return max(400, min(3000, round(raw_elo + comp_adj * 0.65)))
+
+
+def check_brilliant_gates_1_to_5(
     board_before: chess.Board,
     board_after: chess.Board,
     move: chess.Move,
@@ -423,48 +633,46 @@ def is_true_brilliant_sacrifice(
     wp_loss: float,
     wp_second_gap: Optional[float],
     is_forced_mate: bool,
-) -> bool:
+) -> Tuple[bool, Optional[chess.Square]]:
     """
-    Strict 5-Gate Chess.com-style SEE Net-Sacrifice Brilliant Detector.
-    Eliminates false positives like Nxc6/Bxc6 equal trades, already-winning fluff,
-    and already-hanging desperado noise.
+    Gates 1-5 of the Chess.com-style SEE Net-Sacrifice Brilliant Detector.
+    Returns (passed, sacrificed_square) so Gate 6 can PV-verify acceptance.
     """
     # Gate 1: Soundness (must be top or near-top move, and not losing after)
     if not (is_best or wp_loss <= 2.0):
-        return False
+        return False, None
     if wp_after < 50.0:
-        return False
+        return False, None
 
-    # Gate 2: Competitive position (no fake brilliants when already crushing +6 or up a queen)
+    # Gate 2: Competitive position (no fake brilliants when already crushing +6 or up a rook+)
     w_mat, b_mat = board_material(board_before)
     mat_diff_mover = (w_mat - b_mat) if mover_color == chess.WHITE else (b_mat - w_mat)
     if wp_before >= 88.0 and not is_forced_mate:
-        return False
+        return False, None
     if mat_diff_mover >= 5 and not is_forced_mate:
-        return False
+        return False, None
 
     # Gate 3: Ignore promotions & equal/profitable captures (e.g. Bxc6 capturing Knight=3)
     moved_piece = board_before.piece_at(move.from_square)
     if moved_piece is None or move.promotion is not None:
-        return False
+        return False, None
     moved_val = PIECE_VAL.get(moved_piece.piece_type, 0)
     if captured_val >= moved_val and captured_val >= 3:
-        return False
+        return False, None
 
     enemy_color = not mover_color
 
     # Gate 4: True NET material sacrifice via Static Exchange Evaluation (SEE)
-    # Check moved piece OR another newly-offered non-pawn piece of mover
-    offered_net_sac = False
+    sac_sq: Optional[chess.Square] = None
 
     # 4a. Did the moved piece itself step into a net material loss?
     if moved_val >= 3:
         gain_on_dest = see_capture_gain(board_after, move.to_square, enemy_color)
         if gain_on_dest - captured_val >= 2:
-            offered_net_sac = True
+            sac_sq = move.to_square
 
     # 4b. Or did mover deliberately leave/expose another non-pawn piece en prise?
-    if not offered_net_sac:
+    if sac_sq is None:
         for ptype in (chess.QUEEN, chess.ROOK, chess.BISHOP, chess.KNIGHT):
             for sq in board_after.pieces(ptype, mover_color):
                 if sq == move.to_square:
@@ -472,36 +680,127 @@ def is_true_brilliant_sacrifice(
                 gain_after = see_capture_gain(board_after, sq, enemy_color)
                 if gain_after - captured_val < 2:
                     continue
-                # Must either be newly exposed (gain increased) OR stayed hanging while mover played sharp winning shot
                 gain_before = see_capture_gain(board_before, sq, enemy_color) if board_before.piece_at(sq) else 0
                 if gain_after > gain_before or (gain_after >= 3 and (wp_second_gap is None or wp_second_gap >= 6.0)):
-                    offered_net_sac = True
+                    sac_sq = sq
                     break
-            if offered_net_sac:
+            if sac_sq is not None:
                 break
 
-    if not offered_net_sac:
-        return False
+    if sac_sq is None:
+        return False, None
 
-    # Gate 5: Filter out simple mutual counter-attacks (desperado) where mover left an enemy
-    # piece of equal/higher value hanging and quiet alternatives were just as good.
+    # Gate 5: Filter out simple mutual counter-attacks where quiet alternatives were equally good
     if wp_second_gap is not None and wp_second_gap < 3.5 and not is_forced_mate:
-        return False
+        return False, None
 
-    return True
+    return True, sac_sq
 
 
 # ---------------------------------------------------------------------------
-# Lichess Cloud Eval + Stockfish 19 MultiPV=2 Evaluation Helpers
+# 7-Piece Syzygy Tablebase + Lichess Cloud Eval + Stockfish 19 Helpers
 # ---------------------------------------------------------------------------
 
-async def fetch_lichess_cloud(fen: str, multi_pv: int = 2) -> Optional[Dict[str, Any]]:
+def parse_syzygy_response(board: chess.Board, data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """
+    Parse tablebase.lichess.ovh/standard JSON into White-perspective eval dict.
+    Top-level `category`/`dtm` is from side-to-move's perspective;
+    each entry in `moves` has `category`/`dtm` from OPPONENT's perspective after that move.
+    """
+    moves = data.get("moves") or []
+    cat = str(data.get("category") or "").lower()
+    if not moves or not cat:
+        return None
+
+    is_white_turn = board.turn == chess.WHITE
+
+    def stm_to_white(stm_cp: int, stm_mate: Optional[int]) -> Tuple[int, Optional[int]]:
+        if is_white_turn:
+            return stm_cp, stm_mate
+        return -stm_cp, (-stm_mate if stm_mate is not None else None)
+
+    def cat_to_stm_score(category_str: str, dtm_val: Any) -> Tuple[int, Optional[int]]:
+        c = category_str.lower()
+        if dtm_val is not None:
+            try:
+                dtm_plies = int(dtm_val)
+                if dtm_plies != 0:
+                    m_moves = max(1, math.ceil(abs(dtm_plies) / 2))
+                    if dtm_plies > 0:
+                        return 9999, m_moves
+                    return -9999, -m_moves
+            except Exception:
+                pass
+        if c in ("win", "maybe-win"):
+            return 1200, None
+        if c in ("loss", "maybe-loss"):
+            return -1200, None
+        # draw, cursed-win, blessed-loss -> theoretical 50-move draw
+        return 0, None
+
+    stm_cp, stm_mate = cat_to_stm_score(cat, data.get("dtm"))
+    w_cp, w_mate = stm_to_white(stm_cp, stm_mate)
+
+    best_uci = str(moves[0].get("uci") or "").strip()
+    if not best_uci:
+        return None
+
+    sec_w_cp: Optional[int] = None
+    sec_w_mate: Optional[int] = None
+    if len(moves) > 1:
+        m2 = moves[1]
+        m2_cat = str(m2.get("category") or "").lower()
+        m2_dtm = m2.get("dtm")
+        # Invert opponent's category/dtm back to side-to-move perspective
+        opp_cp, opp_mate = cat_to_stm_score(m2_cat, m2_dtm)
+        stm_sec_cp = -opp_cp
+        stm_sec_mate = -opp_mate if opp_mate is not None else None
+        sec_w_cp, sec_w_mate = stm_to_white(stm_sec_cp, stm_sec_mate)
+
+    return {
+        "whiteCp": w_cp,
+        "whiteMate": w_mate,
+        "bestMove": best_uci,
+        "pv": best_uci,
+        "secondCp": sec_w_cp,
+        "secondMate": sec_w_mate,
+        "depth": 99,
+        "source": "syzygy",
+    }
+
+
+async def fetch_syzygy_tablebase(board: chess.Board) -> Optional[Dict[str, Any]]:
+    if not USE_SYZYGY or http_client is None:
+        return None
+    if piece_count(board) > 7 or board.castling_rights:
+        return None
+    try:
+        resp = await http_client.get(
+            "https://tablebase.lichess.ovh/standard",
+            params={"fen": board.fen()},
+            timeout=1.2,
+        )
+        if resp.status_code != 200:
+            return None
+        parsed = parse_syzygy_response(board, resp.json())
+        if parsed is not None:
+            STATS["syzygyHits"] += 1
+            cache_put(board, parsed, has_multi_pv=True)
+        return parsed
+    except Exception:
+        return None
+
+
+async def fetch_lichess_cloud(board: chess.Board, multi_pv: int = 2) -> Optional[Dict[str, Any]]:
     if not USE_LICHESS_CLOUD or http_client is None:
+        return None
+    if not can_use_position_cache(board):
         return None
     try:
         resp = await http_client.get(
             "https://lichess.org/api/cloud-eval",
-            params={"fen": fen, "multiPv": multi_pv},
+            params={"fen": board.fen(), "multiPv": multi_pv},
+            timeout=1.3,
         )
         if resp.status_code != 200:
             return None
@@ -532,7 +831,7 @@ async def fetch_lichess_cloud(fen: str, multi_pv: int = 2) -> Optional[Dict[str,
         top = parse_pv_item(pvs[0])
         second = parse_pv_item(pvs[1]) if len(pvs) > 1 else None
         STATS["cloudHits"] += 1
-        return {
+        result = {
             "whiteCp": top["whiteCp"],
             "whiteMate": top["whiteMate"],
             "bestMove": top["bestMove"],
@@ -542,6 +841,8 @@ async def fetch_lichess_cloud(fen: str, multi_pv: int = 2) -> Optional[Dict[str,
             "depth": int(data.get("depth", 30)),
             "source": "cloud",
         }
+        cache_put(board, result, has_multi_pv=(multi_pv >= 2 and (second is not None or board.legal_moves.count() <= 1)))
+        return result
     except Exception:
         return None
 
@@ -551,30 +852,16 @@ async def eval_with_stockfish(
     depth: int = 14,
     multi_pv: int = 2,
     time_cap: float = 0.85,
+    use_cache: bool = True,
 ) -> Dict[str, Any]:
-    if board.is_checkmate():
-        w_won = board.turn == chess.BLACK
-        return {
-            "whiteCp": 9999 if w_won else -9999,
-            "whiteMate": 0,
-            "bestMove": "",
-            "pv": "",
-            "secondCp": None,
-            "secondMate": None,
-            "depth": depth,
-            "source": "terminal",
-        }
-    if board.is_stalemate() or board.is_insufficient_material():
-        return {
-            "whiteCp": 0,
-            "whiteMate": None,
-            "bestMove": "",
-            "pv": "",
-            "secondCp": None,
-            "secondMate": None,
-            "depth": depth,
-            "source": "terminal",
-        }
+    term = check_terminal_board(board, depth=depth)
+    if term is not None:
+        return term
+
+    if use_cache:
+        cached = cache_get(board, min_depth=depth, need_second=(multi_pv >= 2))
+        if cached is not None:
+            return cached
 
     legal_cnt = board.legal_moves.count()
     actual_mpv = min(multi_pv, max(1, legal_cnt))
@@ -612,7 +899,7 @@ async def eval_with_stockfish(
     second = extract_info(infos[1]) if len(infos) > 1 else None
     STATS["engineEvals"] += 1
 
-    return {
+    result = {
         "whiteCp": top["whiteCp"],
         "whiteMate": top["whiteMate"],
         "bestMove": top["bestMove"],
@@ -622,7 +909,189 @@ async def eval_with_stockfish(
         "depth": top["depth"],
         "source": "stockfish",
     }
+    cache_put(board, result, has_multi_pv=(multi_pv >= 2 and (second is not None or legal_cnt <= 1)))
+    return result
 
+
+# ---------------------------------------------------------------------------
+# 2-Pass Critical Position Selector & Gate-6 Brilliant Verifier
+# ---------------------------------------------------------------------------
+
+def select_critical_plies(
+    boards: List[chess.Board],
+    parsed_moves: List[chess.Move],
+    evals: List[Dict[str, Any]],
+    pass2_depth: int,
+    max_pass2_evals: int = 8,
+) -> List[int]:
+    """
+    Pick up to `max_pass2_evals` critical board indices (preferring before/after pairs
+    around turning points, mate swings, and sacrifice candidates) for Pass-2 deepening.
+    """
+    win_probs_w = [win_prob_white(ev["whiteCp"], ev["whiteMate"]) for ev in evals]
+    scored_moves: List[Tuple[float, int]] = []
+
+    def needs_deepening(idx: int) -> bool:
+        ev = evals[idx]
+        if ev.get("source") in ("terminal", "cloud", "syzygy"):
+            return False
+        if ev.get("depth", 0) >= pass2_depth:
+            return False
+        return True
+
+    for i, mv in enumerate(parsed_moves):
+        if not needs_deepening(i) and not needs_deepening(i + 1):
+            continue
+
+        board_b = boards[i]
+        mover_is_w = board_b.turn == chess.WHITE
+        wp_b = win_probs_w[i] if mover_is_w else (100.0 - win_probs_w[i])
+        wp_a = win_probs_w[i + 1] if mover_is_w else (100.0 - win_probs_w[i + 1])
+        wp_swing = abs(win_probs_w[i + 1] - win_probs_w[i])
+        wp_loss = max(0.0, wp_b - wp_a)
+
+        score = 0.0
+        if wp_swing >= 7.0:
+            score += wp_swing
+
+        # Mate appeared or disappeared
+        b_mate = evals[i].get("whiteMate")
+        a_mate = evals[i + 1].get("whiteMate")
+        if (b_mate is None) != (a_mate is None):
+            score += 25.0
+
+        # Candidate sacrifice (non-pawn moved onto attacked square or losing material)
+        moved_p = board_b.piece_at(mv.from_square)
+        cap_p = board_b.piece_at(mv.to_square)
+        moved_v = PIECE_VAL.get(moved_p.piece_type, 0) if moved_p else 0
+        cap_v = PIECE_VAL.get(cap_p.piece_type, 0) if cap_p else 0
+        if moved_v >= 3 and moved_v > cap_v and wp_loss <= 4.5 and wp_a >= 48.0:
+            if see_capture_gain(boards[i + 1], mv.to_square, not board_b.turn) - cap_v >= 2:
+                score += 22.0
+
+        # Candidate Great move (large gap between #1 and #2 move)
+        if evals[i].get("secondCp") is not None or evals[i].get("secondMate") is not None:
+            wp_sec_w = win_prob_white(evals[i].get("secondCp"), evals[i].get("secondMate"))
+            wp_sec = wp_sec_w if mover_is_w else (100.0 - wp_sec_w)
+            if (wp_b - wp_sec) >= 12.0 and wp_loss <= 3.0:
+                score += 12.0
+
+        if score > 0.0:
+            scored_moves.append((score, i))
+
+    scored_moves.sort(key=lambda x: x[0], reverse=True)
+
+    chosen: List[int] = []
+    chosen_set: Set[int] = set()
+    for _, move_idx in scored_moves:
+        for pos_idx in (move_idx, move_idx + 1):
+            if pos_idx not in chosen_set and needs_deepening(pos_idx):
+                chosen.append(pos_idx)
+                chosen_set.add(pos_idx)
+                if len(chosen) >= max_pass2_evals:
+                    return chosen
+    return chosen
+
+
+async def verify_brilliant_candidates(
+    boards: List[chess.Board],
+    parsed_moves: List[chess.Move],
+    evals: List[Dict[str, Any]],
+    verify_depth: int = 14,
+) -> Set[int]:
+    """
+    Gate 6 (PV-Verified Acceptance Check):
+    For any ply that passes Gates 1-5, push opponent's best capture of the sacrificed
+    piece and verify with Stockfish that mover's advantage still holds (>= 50% and
+    doesn't collapse > 6% from wp_after). Returns set of rejected plies.
+    """
+    rejected: Set[int] = set()
+    win_probs_w = [win_prob_white(ev["whiteCp"], ev["whiteMate"]) for ev in evals]
+    checks_done = 0
+
+    for i, mv in enumerate(parsed_moves):
+        ply = i + 1
+        if ply <= 4 or checks_done >= 4:
+            continue
+
+        board_b = boards[i]
+        board_a = boards[ply]
+        mover_bool = board_b.turn
+        mover = "w" if mover_bool == chess.WHITE else "b"
+        before = evals[i]
+        after = evals[ply]
+
+        wp_b = win_probs_w[i] if mover == "w" else (100.0 - win_probs_w[i])
+        wp_a = win_probs_w[ply] if mover == "w" else (100.0 - win_probs_w[ply])
+        wp_loss = max(0.0, wp_b - wp_a)
+
+        wp_sec_gap: Optional[float] = None
+        if before.get("secondCp") is not None or before.get("secondMate") is not None:
+            wp_sec_w = win_prob_white(before.get("secondCp"), before.get("secondMate"))
+            wp_sec = wp_sec_w if mover == "w" else (100.0 - wp_sec_w)
+            wp_sec_gap = max(0.0, wp_b - wp_sec)
+
+        cap_p = board_b.piece_at(mv.to_square)
+        if cap_p is None and board_b.is_en_passant(mv):
+            cap_val = 1
+        else:
+            cap_val = PIECE_VAL.get(cap_p.piece_type, 0) if cap_p else 0
+
+        best_before = before.get("bestMove") or ""
+        is_best = bool(best_before and mv.uci().lower() == best_before.lower())
+
+        after_mate = after.get("whiteMate")
+        is_mate_by_mover = board_a.is_checkmate() and (
+            (mover == "w" and board_a.turn == chess.BLACK)
+            or (mover == "b" and board_a.turn == chess.WHITE)
+        )
+        is_forced_mate = is_mate_by_mover or (
+            after_mate is not None
+            and ((mover == "w" and after_mate > 0) or (mover == "b" and after_mate < 0))
+        )
+
+        passed_1_5, sac_sq = check_brilliant_gates_1_to_5(
+            board_before=board_b,
+            board_after=board_a,
+            move=mv,
+            mover_color=mover_bool,
+            captured_val=cap_val,
+            is_best=is_best,
+            wp_before=wp_b,
+            wp_after=wp_a,
+            wp_loss=wp_loss,
+            wp_second_gap=wp_sec_gap,
+            is_forced_mate=is_forced_mate,
+        )
+        if not passed_1_5 or sac_sq is None or is_forced_mate:
+            continue
+
+        accept_mv = find_best_enemy_capture(board_a, sac_sq)
+        if accept_mv is None:
+            continue
+
+        sim = board_a.copy(stack=False)
+        sim.push(accept_mv)
+        checks_done += 1
+
+        ev_acc = await eval_with_stockfish(
+            sim,
+            depth=min(verify_depth, 15),
+            multi_pv=1,
+            time_cap=0.50,
+            use_cache=True,
+        )
+        wp_acc_w = win_prob_white(ev_acc["whiteCp"], ev_acc["whiteMate"])
+        wp_acc = wp_acc_w if mover == "w" else (100.0 - wp_acc_w)
+        if wp_acc < 50.0 or (wp_a - wp_acc) > 6.5:
+            rejected.add(ply)
+
+    return rejected
+
+
+# ---------------------------------------------------------------------------
+# Final Report Builder
+# ---------------------------------------------------------------------------
 
 def build_final_report(
     game_id: str,
@@ -632,9 +1101,13 @@ def build_final_report(
     san_moves: List[str],
     evals: List[Dict[str, Any]],
     depth: int,
+    white_rating: Optional[int] = None,
+    black_rating: Optional[int] = None,
+    rejected_brilliant_plies: Optional[Set[int]] = None,
 ) -> Dict[str, Any]:
+    rejected_brilliants = rejected_brilliant_plies or set()
     uci_moves = [m.uci() for m in parsed_moves]
-    opening = detect_opening(uci_moves) if start_fen == chess.STARTING_FEN else ""
+    opening, opening_plies = detect_opening(uci_moves) if start_fen == chess.STARTING_FEN else ("", 0)
 
     counts = {
         "w": {k: 0 for k in CLS_ORDER},
@@ -643,6 +1116,7 @@ def build_final_report(
     win_probs_white = [win_prob_white(ev["whiteCp"], ev["whiteMate"]) for ev in evals]
     move_details: List[Dict[str, Any]] = []
     acc_entries: List[Tuple[int, str, float]] = []
+    second_gaps: List[float] = []
     phase_acc: Dict[str, Dict[str, List[float]]] = {
         "opening": {"w": [], "b": []},
         "middlegame": {"w": [], "b": []},
@@ -651,6 +1125,9 @@ def build_final_report(
 
     total_plies = len(parsed_moves)
     prev_capture_sq: Optional[chess.Square] = None
+
+    # Pre-convert PV UCI lines to clean SAN for UI display
+    pv_san_list = [pv_uci_to_san(boards[idx], ev.get("pv", ""), max_moves=8) for idx, ev in enumerate(evals)]
 
     for i in range(total_plies):
         ply = i + 1
@@ -677,6 +1154,7 @@ def build_final_report(
             wp_sec_w = win_prob_white(before.get("secondCp"), before.get("secondMate"))
             wp_sec = wp_sec_w if mover == "w" else (100.0 - wp_sec_w)
             wp_second_gap = max(0.0, wp_before - wp_sec)
+            second_gaps.append(wp_second_gap)
 
         move_acc = max(0.0, min(100.0, 103.1668 * math.exp(-0.04354 * wp_loss) - 3.1669))
         acc_entries.append((ply, mover, move_acc))
@@ -696,12 +1174,19 @@ def build_final_report(
         is_recapture = prev_capture_sq is not None and mv.to_square == prev_capture_sq
         prev_capture_sq = mv.to_square if captured_val > 0 else None
 
+        # Exact UCI comparison (fixes underpromotion bug where e7e8n matched e7e8q)
         best_before = before.get("bestMove") or ""
-        is_best = bool(best_before and uci[:4] == best_before[:4])
+        best_before_san = uci_to_san(board_before, best_before) if best_before else ""
+        is_best = bool(best_before and uci.lower() == best_before.lower())
 
+        # Direct checkmate (#) counts as forced mate by mover
         after_mate = after.get("whiteMate")
         before_mate = before.get("whiteMate")
-        is_forced_mate = (
+        is_checkmate_by_mover = board_after.is_checkmate() and (
+            (mover == "w" and board_after.turn == chess.BLACK)
+            or (mover == "b" and board_after.turn == chess.WHITE)
+        )
+        is_forced_mate = is_checkmate_by_mover or (
             after_mate is not None
             and ((mover == "w" and after_mate > 0) or (mover == "b" and after_mate < 0))
         )
@@ -710,25 +1195,31 @@ def build_final_report(
             and ((mover == "w" and before_mate > 0) or (mover == "b" and before_mate < 0))
         )
 
-        # Classification Hierarchy
+        # Check Brilliant (Gates 1-5 + Gate 6 acceptance verification)
+        is_brilliant = False
+        if ply > 4 and ply not in rejected_brilliants:
+            passed_1_5, _ = check_brilliant_gates_1_to_5(
+                board_before=board_before,
+                board_after=board_after,
+                move=mv,
+                mover_color=mover_bool,
+                captured_val=captured_val,
+                is_best=is_best,
+                wp_before=wp_before,
+                wp_after=wp_after,
+                wp_loss=wp_loss,
+                wp_second_gap=wp_second_gap,
+                is_forced_mate=is_forced_mate,
+            )
+            is_brilliant = passed_1_5
+
+        # Classification Hierarchy (with exact opening-book ply boundary)
         cls = "good"
-        if ply <= 12 and wp_loss <= 3.5 and opening and before.get("source") == "cloud":
+        if opening and ply <= opening_plies and wp_loss <= 4.0:
             cls = "book"
-        elif ply <= 8 and wp_loss <= 3.5 and opening:
+        elif opening and ply <= min(12, opening_plies + 2) and before.get("source") == "cloud" and wp_loss <= 1.8:
             cls = "book"
-        elif ply > 4 and is_true_brilliant_sacrifice(
-            board_before=board_before,
-            board_after=board_after,
-            move=mv,
-            mover_color=mover_bool,
-            captured_val=captured_val,
-            is_best=is_best,
-            wp_before=wp_before,
-            wp_after=wp_after,
-            wp_loss=wp_loss,
-            wp_second_gap=wp_second_gap,
-            is_forced_mate=is_forced_mate,
-        ):
+        elif is_brilliant:
             cls = "brilliant"
         elif (
             ply > 6
@@ -758,8 +1249,9 @@ def build_final_report(
 
         counts[mover][cls] += 1
 
-        # Clean Coach Explanation
+        # Clean SAN Coach Explanation
         eval_str = format_eval_text(after["whiteCp"], after["whiteMate"])
+        better_label = best_before_san or best_before
         if cls == "book" and opening:
             coach_msg = f"{opening}."
         elif cls == "brilliant":
@@ -767,27 +1259,32 @@ def build_final_report(
         elif cls == "great":
             coach_msg = f"Great find — the only strong move here! ({eval_str})"
         elif cls == "miss":
-            coach_msg = f"Missed a winning chance. Better was {best_before or 'the top line'}."
-        elif cls in ("blunder", "mistake", "inaccuracy") and best_before and not is_best:
-            coach_msg = f"{cls.capitalize()}. Better was {best_before}."
+            coach_msg = f"Missed a winning chance. Better was {better_label or 'the top line'}."
+        elif cls in ("blunder", "mistake", "inaccuracy") and better_label and not is_best:
+            coach_msg = f"{cls.capitalize()}. Better was {better_label}."
         elif cls == "best":
-            coach_msg = f"Best move ({eval_str})."
+            if after.get("source") == "syzygy":
+                coach_msg = f"Best move — Syzygy Tablebase ({eval_str})."
+            else:
+                coach_msg = f"Best move ({eval_str})."
         else:
             coach_msg = CLS_DESC[cls]
 
-        # Compact per-eval payload for frontend + DB storage
         ev_before_clean = {
             "whiteCp": before["whiteCp"],
             "whiteMate": before["whiteMate"],
             "bestMove": best_before,
-            "pv": before.get("pv", ""),
+            "bestMoveSan": best_before_san,
+            "pv": pv_san_list[i] or before.get("pv", ""),
             "depth": before.get("depth", depth),
         }
+        after_best = after.get("bestMove", "")
         ev_after_clean = {
             "whiteCp": after["whiteCp"],
             "whiteMate": after["whiteMate"],
-            "bestMove": after.get("bestMove", ""),
-            "pv": after.get("pv", ""),
+            "bestMove": after_best,
+            "bestMoveSan": uci_to_san(board_after, after_best) if after_best else "",
+            "pv": pv_san_list[ply] or after.get("pv", ""),
             "depth": after.get("depth", depth),
         }
 
@@ -803,16 +1300,18 @@ def build_final_report(
                 "evalBefore": ev_before_clean,
                 "evalAfter": ev_after_clean,
                 "bestMoveBefore": best_before,
-                "pvBefore": before.get("pv", ""),
+                "bestMoveBeforeSan": best_before_san,
+                "pvBefore": pv_san_list[i] or before.get("pv", ""),
                 "coachMsg": coach_msg,
             }
         )
 
     w_acc = compute_lichess_accuracy(win_probs_white, acc_entries, "w")
     b_acc = compute_lichess_accuracy(win_probs_white, acc_entries, "b")
+    complexity = compute_game_complexity(win_probs_white, second_gaps, total_plies)
 
-    def est_elo(acc: float) -> int:
-        return max(400, min(3000, round(450 + 2350 * ((acc / 100.0) ** 1.85))))
+    w_elo = estimate_game_elo(w_acc, complexity, total_plies, white_rating, black_rating)
+    b_elo = estimate_game_elo(b_acc, complexity, total_plies, black_rating, white_rating)
 
     def avg_or_none(arr: List[float]) -> Optional[float]:
         return round(sum(arr) / len(arr), 1) if arr else None
@@ -835,10 +1334,11 @@ def build_final_report(
             "whiteCp": ev["whiteCp"],
             "whiteMate": ev["whiteMate"],
             "bestMove": ev.get("bestMove", ""),
-            "pv": ev.get("pv", ""),
+            "bestMoveSan": uci_to_san(boards[idx], ev.get("bestMove", "")) if ev.get("bestMove") else "",
+            "pv": pv_san_list[idx] or ev.get("pv", ""),
             "depth": ev.get("depth", depth),
         }
-        for ev in evals
+        for idx, ev in enumerate(evals)
     ]
 
     phases = {}
@@ -852,13 +1352,14 @@ def build_final_report(
         "engine": engine_name,
         "depth": depth,
         "opening": opening,
+        "complexity": complexity,
         "evals": clean_evals,
         "moveDetails": move_details,
         "counts": counts,
         "whiteAcc": w_acc,
         "blackAcc": b_acc,
-        "whiteElo": est_elo(w_acc),
-        "blackElo": est_elo(b_acc),
+        "whiteElo": w_elo,
+        "blackElo": b_elo,
         "phases": phases,
     }
 
@@ -873,6 +1374,8 @@ class AnalyzeRequest(BaseModel):
     sanMoves: List[str] = Field(default_factory=list)
     startFen: Optional[str] = None
     depth: int = Field(default=14, ge=10, le=18)
+    whiteRating: Optional[int] = None
+    blackRating: Optional[int] = None
 
 
 class EvalFenRequest(BaseModel):
@@ -892,6 +1395,7 @@ async def health():
         "hashMb": ENGINE_HASH_MB,
         "uptimeSec": int(time.time() - START_TIME),
         "openingsLoaded": len(OPENINGS),
+        "cacheSize": len(fen_cache),
         **STATS,
     }
 
@@ -904,26 +1408,38 @@ async def eval_single_fen(req: EvalFenRequest):
         raise HTTPException(status_code=400, detail="Invalid FEN")
 
     STATS["totalBranchEvals"] += 1
-    cloud = await fetch_lichess_cloud(board.fen(), multi_pv=1)
-    if cloud:
+    target_d = min(req.depth, 15)
+
+    def format_eval_resp(ev: Dict[str, Any]) -> Dict[str, Any]:
+        bm = ev.get("bestMove", "")
         return {
-            "whiteCp": cloud["whiteCp"],
-            "whiteMate": cloud["whiteMate"],
-            "bestMove": cloud["bestMove"],
-            "pv": cloud["pv"],
-            "depth": cloud["depth"],
-            "source": "cloud",
+            "whiteCp": ev["whiteCp"],
+            "whiteMate": ev["whiteMate"],
+            "bestMove": bm,
+            "bestMoveSan": uci_to_san(board, bm) if bm else "",
+            "pv": pv_uci_to_san(board, ev.get("pv", ""), max_moves=8) or ev.get("pv", ""),
+            "depth": ev.get("depth", target_d),
+            "source": ev.get("source", "stockfish"),
         }
 
-    ev = await eval_with_stockfish(board, depth=min(req.depth, 15), multi_pv=1, time_cap=0.65)
-    return {
-        "whiteCp": ev["whiteCp"],
-        "whiteMate": ev["whiteMate"],
-        "bestMove": ev["bestMove"],
-        "pv": ev["pv"],
-        "depth": ev["depth"],
-        "source": ev["source"],
-    }
+    term = check_terminal_board(board, depth=target_d)
+    if term is not None:
+        return format_eval_resp(term)
+
+    cached = cache_get(board, min_depth=target_d, need_second=False)
+    if cached is not None:
+        return format_eval_resp(cached)
+
+    syz = await fetch_syzygy_tablebase(board)
+    if syz is not None:
+        return format_eval_resp(syz)
+
+    cloud = await fetch_lichess_cloud(board, multi_pv=1)
+    if cloud is not None:
+        return format_eval_resp(cloud)
+
+    ev = await eval_with_stockfish(board, depth=target_d, multi_pv=1, time_cap=0.60, use_cache=False)
+    return format_eval_resp(ev)
 
 
 @app.post("/analyze")
@@ -939,7 +1455,8 @@ async def analyze_game_sse(req: AnalyzeRequest):
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid startFen")
 
-    boards: List[chess.Board] = [cur_board.copy(stack=False)]
+    # Preserve move_stack for 3-fold repetition & 50-move rule awareness
+    boards: List[chess.Board] = [cur_board.copy(stack=True)]
     parsed_moves: List[chess.Move] = []
     san_moves: List[str] = []
 
@@ -952,12 +1469,19 @@ async def analyze_game_sse(req: AnalyzeRequest):
             cur_board.push(mv)
             parsed_moves.append(mv)
             san_moves.append(san)
-            boards.append(cur_board.copy(stack=False))
+            boards.append(cur_board.copy(stack=True))
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid move at ply {idx + 1}: {exc}")
 
     target_depth = min(max(req.depth, 12), 17)
-    per_ply_time = 0.80 if target_depth <= 14 else 1.45
+    is_deep_mode = target_depth >= 15
+
+    # 2-Pass Adaptive Search caps (Render Free 0.1 CPU safe)
+    pass1_depth = 13 if is_deep_mode else 11
+    pass1_time = 0.45 if is_deep_mode else 0.22
+    pass2_depth = 18 if is_deep_mode else 16
+    pass2_time = 1.60 if is_deep_mode else 1.10
+    max_pass2_evals = 10 if is_deep_mode else 8
 
     async def event_stream():
         STATS["queueWaiting"] += 1
@@ -966,10 +1490,18 @@ async def analyze_game_sse(req: AnalyzeRequest):
             evals: List[Dict[str, Any]] = []
             consecutive_cloud_misses = 0
 
+            # ---------------- PASS 1: Fast Sweep + Terminal + Cache + Syzygy + Cloud ----------------
             for ply, bd in enumerate(boards):
-                ev = None
-                if USE_LICHESS_CLOUD and consecutive_cloud_misses < 3 and ply <= 34:
-                    ev = await fetch_lichess_cloud(bd.fen(), multi_pv=2)
+                ev = check_terminal_board(bd, depth=pass1_depth)
+
+                if ev is None:
+                    ev = cache_get(bd, min_depth=pass1_depth, need_second=True)
+
+                if ev is None and piece_count(bd) <= 7 and not bd.castling_rights:
+                    ev = await fetch_syzygy_tablebase(bd)
+
+                if ev is None and USE_LICHESS_CLOUD and consecutive_cloud_misses < 3 and ply <= 34:
+                    ev = await fetch_lichess_cloud(bd, multi_pv=2)
                     if ev is None:
                         consecutive_cloud_misses += 1
                     else:
@@ -978,13 +1510,14 @@ async def analyze_game_sse(req: AnalyzeRequest):
                 if ev is None:
                     ev = await eval_with_stockfish(
                         bd,
-                        depth=target_depth,
+                        depth=pass1_depth,
                         multi_pv=2,
-                        time_cap=per_ply_time,
+                        time_cap=pass1_time,
+                        use_cache=False,
                     )
 
                 evals.append(ev)
-                pct = round(((ply + 1) / total_positions) * 100)
+                pct = round(((ply + 1) / total_positions) * 84)
                 mover = "w" if (ply > 0 and boards[ply - 1].turn == chess.WHITE) else "b"
                 payload = {
                     "ply": ply,
@@ -1002,6 +1535,48 @@ async def analyze_game_sse(req: AnalyzeRequest):
                 yield f"event: progress\ndata: {json.dumps(payload)}\n\n"
                 await asyncio.sleep(0)
 
+            # ---------------- PASS 2: Deep Sniper on Critical Turning Points ----------------
+            critical_plies = select_critical_plies(
+                boards=boards,
+                parsed_moves=parsed_moves,
+                evals=evals,
+                pass2_depth=pass2_depth,
+                max_pass2_evals=max_pass2_evals,
+            )
+
+            total_crit = max(1, len(critical_plies))
+            for idx_c, c_ply in enumerate(critical_plies):
+                bd = boards[c_ply]
+                deep_ev = await eval_with_stockfish(
+                    bd,
+                    depth=pass2_depth,
+                    multi_pv=2,
+                    time_cap=pass2_time,
+                    use_cache=True,
+                )
+                evals[c_ply] = deep_ev
+                pct = 84 + round(((idx_c + 1) / total_crit) * 14)
+                mover = "w" if (c_ply > 0 and boards[c_ply - 1].turn == chess.WHITE) else "b"
+                # Note: eval=None keeps frontend liveEvals array length exact during Pass 2
+                payload = {
+                    "ply": c_ply,
+                    "total": total_positions - 1,
+                    "pct": min(98, pct),
+                    "san": f"{san_moves[c_ply - 1]} (Deep)" if c_ply > 0 else "Deep check",
+                    "mover": mover,
+                    "eval": None,
+                }
+                yield f"event: progress\ndata: {json.dumps(payload)}\n\n"
+                await asyncio.sleep(0)
+
+            # ---------------- GATE 6: PV-Verified Brilliant Acceptance Check ----------------
+            rejected_brilliants = await verify_brilliant_candidates(
+                boards=boards,
+                parsed_moves=parsed_moves,
+                evals=evals,
+                verify_depth=pass2_depth,
+            )
+
             report = build_final_report(
                 game_id=req.gameId,
                 start_fen=start_fen,
@@ -1010,6 +1585,9 @@ async def analyze_game_sse(req: AnalyzeRequest):
                 san_moves=san_moves,
                 evals=evals,
                 depth=target_depth,
+                white_rating=req.whiteRating,
+                black_rating=req.blackRating,
+                rejected_brilliant_plies=rejected_brilliants,
             )
             STATS["totalGamesAnalyzed"] += 1
             yield f"event: done\ndata: {json.dumps({'report': report})}\n\n"
