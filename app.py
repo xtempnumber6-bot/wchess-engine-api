@@ -1,11 +1,15 @@
 import asyncio
+import base64
+import io
 import json
 import math
 import os
 import shutil
 import time
 from collections import OrderedDict
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
+from urllib.parse import urlparse
 
 import chess
 import chess.engine
@@ -20,8 +24,31 @@ try:
 except ImportError:
     edge_tts = None
 
+try:
+    from PIL import Image, ImageOps
+except ImportError:
+    Image = None
+    ImageOps = None
+
+try:
+    from pymongo import MongoClient, UpdateOne
+except ImportError:
+    MongoClient = None
+    UpdateOne = None
+
 from openings_book import EXTRA_OPENINGS, start_lichess_loader
 
+# ---------------------------------------------------------------------------
+# W Chess — Native Stockfish 19 NNUE Game Review & Branch Eval Server (v2.0)
+# Designed for Render Free Tier (512 MB RAM, 0.1 CPU):
+#   - 2-Pass Adaptive Search (fast depth-11 sweep + deep sniper on turning points)
+#   - In-Memory LRU FEN Transposition Cache (zero external deps, ~2-4 MB RAM)
+#   - 7-Piece Syzygy Endgame Tablebase API (tablebase.lichess.ovh) + fallback
+#   - Lichess Cloud Eval Hybrid + 4,000+ ECO Opening Book (exact book-ply match)
+#   - 6-Gate PV-Verified SEE Brilliant Detector
+#   - Clean SAN Coach Messages & SAN Principal Variations
+#   - 3-Fold Repetition & 50-Move Rule Awareness + Exact Promotion Matching
+#   - Elo-Anchored, Complexity-Adjusted Game Rating + Lichess Harmonic Accuracy
 # ---------------------------------------------------------------------------
 
 STOCKFISH_PATH = os.environ.get("STOCKFISH_PATH") or shutil.which("stockfish") or "/usr/local/bin/stockfish"
@@ -31,10 +58,16 @@ USE_LICHESS_CLOUD = os.environ.get("USE_LICHESS_CLOUD", "1") == "1"
 USE_SYZYGY = os.environ.get("USE_SYZYGY", "1") == "1"
 FEN_CACHE_MAX = int(os.environ.get("FEN_CACHE_MAX", "2500"))
 TTS_CACHE_MAX = int(os.environ.get("TTS_CACHE_MAX", "140"))
+AVATAR_CACHE_MAX = int(os.environ.get("AVATAR_CACHE_MAX", "260"))
 TTS_VOICES = {
     "female": ("en-US-JennyNeural", "en-US-AriaNeural"),
     "male": ("en-US-AndrewNeural", "en-US-GuyNeural"),
 }
+MONGODB_URI = os.environ.get("MONGODB_URI", "").strip()
+MONGODB_DB = os.environ.get("MONGODB_DB", "wchess_engine").strip() or "wchess_engine"
+MONGO_TTL_DAYS = int(os.environ.get("MONGO_TTL_DAYS", "180"))
+ALLOWED_AVATAR_HOSTS = ("t.me", "telegram.org", "api.telegram.org")
+ALLOWED_AVATAR_SUFFIXES = (".telegram-cdn.org", ".telesco.pe", ".telegram.org", ".t.me")
 
 PIECE_VAL = {
     chess.PAWN: 1,
@@ -210,9 +243,13 @@ STATS = {
     "cloudHits": 0,
     "syzygyHits": 0,
     "cacheHits": 0,
+    "mongoHits": 0,
+    "mongoWrites": 0,
     "engineEvals": 0,
     "ttsHits": 0,
     "ttsCacheHits": 0,
+    "avatarHits": 0,
+    "avatarCacheHits": 0,
     "queueWaiting": 0,
 }
 
@@ -221,11 +258,17 @@ engine_transport = None
 engine_instance: Optional[chess.engine.UciProtocol] = None
 engine_name = "Stockfish"
 http_client: Optional[httpx.AsyncClient] = None
+mongo_client = None
+mongo_fen_col = None
+mongo_ready = False
 
 # Bounded LRU cache: epd_key -> evaluation dict (~2-4 MB max at 2,500 entries)
 fen_cache: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
 # Bounded LRU MP3 cache: (voice_key, normalized_text) -> mp3 bytes (~2-3 MB max)
 tts_cache: "OrderedDict[Tuple[str, str], bytes]" = OrderedDict()
+# Bounded LRU Avatar cache: url -> compressed 64x64 JPEG bytes (or b"" if blank/invalid)
+avatar_cache: "OrderedDict[str, bytes]" = OrderedDict()
+
 
 def board_epd_key(board: chess.Board) -> str:
     """Position key ignoring halfmove/fullmove counters so transpositions hit cache."""
@@ -293,6 +336,158 @@ def cache_put(board: chess.Board, ev: Dict[str, Any], has_multi_pv: bool) -> Non
         fen_cache.popitem(last=False)
 
 
+# ---------------------------------------------------------------------------
+# Permanent MongoDB FEN Cache (Non-Blocking, Graceful Fallback)
+# ---------------------------------------------------------------------------
+def _mongo_init_sync() -> bool:
+    global mongo_client, mongo_fen_col, mongo_ready
+    if not MONGODB_URI or MongoClient is None:
+        mongo_ready = False
+        return False
+    try:
+        client = MongoClient(
+            MONGODB_URI,
+            serverSelectionTimeoutMS=2500,
+            connectTimeoutMS=2500,
+            socketTimeoutMS=2500,
+            maxPoolSize=5,
+            minPoolSize=0,
+            appname="wchess-engine-api",
+        )
+        client.admin.command("ping")
+        col = client[MONGODB_DB]["fen_cache"]
+        try:
+            col.create_index("updatedAt", expireAfterSeconds=MONGO_TTL_DAYS * 86400, background=True)
+        except Exception:
+            pass
+        mongo_client = client
+        mongo_fen_col = col
+        mongo_ready = True
+        print(f"[mongo] connected to {MONGODB_DB}.fen_cache")
+        return True
+    except Exception as exc:
+        print(f"[mongo] init skipped/failed: {exc}")
+        mongo_ready = False
+        return False
+
+
+def _mongo_fetch_many_sync(keys: List[str]) -> Dict[str, Dict[str, Any]]:
+    if not mongo_ready or mongo_fen_col is None or not keys:
+        return {}
+    out: Dict[str, Dict[str, Any]] = {}
+    cursor = mongo_fen_col.find({"_id": {"$in": keys}})
+    for doc in cursor:
+        k = doc.get("_id")
+        if k:
+            out[str(k)] = {
+                "whiteCp": doc.get("whiteCp", 0),
+                "whiteMate": doc.get("whiteMate"),
+                "bestMove": doc.get("bestMove", ""),
+                "pv": doc.get("pv", ""),
+                "secondCp": doc.get("secondCp"),
+                "secondMate": doc.get("secondMate"),
+                "depth": doc.get("depth", 0),
+                "hasMultiPv": bool(doc.get("hasMultiPv", False)),
+            }
+    return out
+
+
+def _mongo_upsert_many_sync(items: List[Tuple[str, Dict[str, Any]]]) -> int:
+    if not mongo_ready or mongo_fen_col is None or UpdateOne is None or not items:
+        return 0
+    now_dt = datetime.now(timezone.utc)
+    ops = []
+    for key, ev in items:
+        ops.append(
+            UpdateOne(
+                {"_id": key},
+                {
+                    "$set": {
+                        "whiteCp": ev["whiteCp"],
+                        "whiteMate": ev["whiteMate"],
+                        "bestMove": ev.get("bestMove", ""),
+                        "pv": ev.get("pv", ""),
+                        "secondCp": ev.get("secondCp"),
+                        "secondMate": ev.get("secondMate"),
+                        "depth": ev.get("depth", 0),
+                        "hasMultiPv": bool(ev.get("hasMultiPv", False)),
+                        "updatedAt": now_dt,
+                    }
+                },
+                upsert=True,
+            )
+        )
+    if not ops:
+        return 0
+    mongo_fen_col.bulk_write(ops, ordered=False)
+    return len(ops)
+
+
+async def mongo_prefetch_boards(boards: List[chess.Board]) -> int:
+    if not mongo_ready or not boards:
+        return 0
+    keys_set: Set[str] = set()
+    for bd in boards:
+        if can_use_position_cache(bd):
+            k = board_epd_key(bd)
+            if k not in fen_cache:
+                keys_set.add(k)
+    if not keys_set:
+        return 0
+    try:
+        docs = await asyncio.wait_for(asyncio.to_thread(_mongo_fetch_many_sync, list(keys_set)), timeout=2.2)
+    except Exception:
+        return 0
+    loaded = 0
+    for k, entry in docs.items():
+        prev = fen_cache.get(k)
+        if prev is not None and prev.get("depth", 0) >= entry.get("depth", 0):
+            continue
+        fen_cache[k] = entry
+        fen_cache.move_to_end(k)
+        loaded += 1
+    while len(fen_cache) > FEN_CACHE_MAX:
+        fen_cache.popitem(last=False)
+    if loaded:
+        STATS["mongoHits"] += loaded
+    return loaded
+
+
+async def mongo_fetch_one(board: chess.Board, min_depth: int, need_second: bool) -> Optional[Dict[str, Any]]:
+    if not mongo_ready or not can_use_position_cache(board):
+        return None
+    key = board_epd_key(board)
+    try:
+        docs = await asyncio.wait_for(asyncio.to_thread(_mongo_fetch_many_sync, [key]), timeout=1.2)
+    except Exception:
+        return None
+    entry = docs.get(key)
+    if not entry:
+        return None
+    fen_cache[key] = entry
+    fen_cache.move_to_end(key)
+    while len(fen_cache) > FEN_CACHE_MAX:
+        fen_cache.popitem(last=False)
+    if entry.get("depth", 0) < min_depth:
+        return None
+    if need_second and not entry.get("hasMultiPv", False) and board.legal_moves.count() > 1:
+        return None
+    STATS["mongoHits"] += 1
+    out = dict(entry)
+    out["source"] = "cache"
+    return out
+
+
+async def mongo_save_entries_bg(items: List[Tuple[str, Dict[str, Any]]]) -> None:
+    if not mongo_ready or not items:
+        return
+    try:
+        written = await asyncio.wait_for(asyncio.to_thread(_mongo_upsert_many_sync, items), timeout=4.0)
+        STATS["mongoWrites"] += written
+    except Exception:
+        pass
+
+
 async def ensure_engine() -> chess.engine.UciProtocol:
     global engine_transport, engine_instance, engine_name
     if engine_instance is not None:
@@ -326,8 +521,8 @@ async def ensure_engine() -> chess.engine.UciProtocol:
 async def on_startup():
     global http_client
     http_client = httpx.AsyncClient(
-        timeout=httpx.Timeout(1.4, connect=0.9),
-        headers={"User-Agent": "WChess-Engine-API/2.0"},
+        timeout=httpx.Timeout(1.6, connect=0.9),
+        headers={"User-Agent": "WChess-Engine-API/2.1"},
     )
     async with engine_lock:
         try:
@@ -335,11 +530,13 @@ async def on_startup():
         except Exception as exc:
             print(f"[startup] engine init warning: {exc}")
     start_lichess_loader(OPENINGS)
+    if MONGODB_URI:
+        asyncio.create_task(asyncio.to_thread(_mongo_init_sync))
 
 
 @app.on_event("shutdown")
 async def on_shutdown():
-    global engine_instance, http_client
+    global engine_instance, http_client, mongo_client, mongo_fen_col, mongo_ready
     if engine_instance is not None:
         try:
             await engine_instance.quit()
@@ -349,6 +546,14 @@ async def on_shutdown():
     if http_client is not None:
         await http_client.aclose()
         http_client = None
+    if mongo_client is not None:
+        try:
+            mongo_client.close()
+        except Exception:
+            pass
+        mongo_client = None
+        mongo_fen_col = None
+        mongo_ready = False
 
 
 # ---------------------------------------------------------------------------
@@ -1394,12 +1599,15 @@ async def health():
         "engine": engine_name,
         "engineReady": ready,
         "ttsReady": edge_tts is not None,
+        "avatarReady": Image is not None,
+        "mongoReady": mongo_ready,
         "threads": ENGINE_THREADS,
         "hashMb": ENGINE_HASH_MB,
         "uptimeSec": int(time.time() - START_TIME),
         "openingsLoaded": len(OPENINGS),
         "cacheSize": len(fen_cache),
         "ttsCacheSize": len(tts_cache),
+        "avatarCacheSize": len(avatar_cache),
         **STATS,
     }
 
@@ -1461,6 +1669,106 @@ async def tts_get(
         },
     )
 
+
+def _is_allowed_avatar_url(raw_url: str) -> bool:
+    try:
+        parsed = urlparse(raw_url.strip())
+        if parsed.scheme != "https":
+            return False
+        host = (parsed.hostname or "").lower()
+        if not host:
+            return False
+        if host in ALLOWED_AVATAR_HOSTS:
+            return True
+        return any(host.endswith(suf) for suf in ALLOWED_AVATAR_SUFFIXES)
+    except Exception:
+        return False
+
+
+def _compress_avatar_sync(raw_bytes: bytes) -> Optional[bytes]:
+    if Image is None or not raw_bytes:
+        return None
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            w, h = img.size
+            # Telegram returns 1x1 transparent placeholder when PFP is hidden or deleted
+            if w <= 16 or h <= 16:
+                return None
+            if ImageOps is not None:
+                img = ImageOps.fit(img.convert("RGB"), (64, 64), method=Image.Resampling.LANCZOS)
+            else:
+                img = img.convert("RGB").resize((64, 64))
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=74, optimize=True)
+            data = buf.getvalue()
+            if len(data) > 5500:
+                buf = io.BytesIO()
+                img.save(buf, format="JPEG", quality=58, optimize=True)
+                data = buf.getvalue()
+            return data if data else None
+    except Exception:
+        return None
+
+
+async def fetch_compressed_avatar(raw_url: str) -> Optional[bytes]:
+    clean_url = str(raw_url or "").strip()
+    if not clean_url or len(clean_url) > 512 or not _is_allowed_avatar_url(clean_url):
+        return None
+
+    cached = avatar_cache.get(clean_url)
+    if cached is not None:
+        avatar_cache.move_to_end(clean_url)
+        STATS["avatarCacheHits"] += 1
+        return cached if cached else None
+
+    if http_client is None:
+        return None
+
+    try:
+        resp = await http_client.get(clean_url, follow_redirects=True, timeout=4.0)
+        if resp.status_code != 200 or not resp.content or len(resp.content) > 1_500_000:
+            avatar_cache[clean_url] = b""
+            return None
+        ctype = (resp.headers.get("content-type") or "").lower()
+        if "image" not in ctype and not resp.content[:4].startswith((b"\xff\xd8", b"\x89PNG", b"RIFF")):
+            avatar_cache[clean_url] = b""
+            return None
+        jpeg_bytes = await asyncio.to_thread(_compress_avatar_sync, resp.content)
+        avatar_cache[clean_url] = jpeg_bytes or b""
+        avatar_cache.move_to_end(clean_url)
+        while len(avatar_cache) > AVATAR_CACHE_MAX:
+            avatar_cache.popitem(last=False)
+        if jpeg_bytes:
+            STATS["avatarHits"] += 1
+        return jpeg_bytes
+    except Exception:
+        return None
+
+
+@app.get("/avatar")
+async def avatar_json(url: str = Query(..., min_length=10, max_length=512)):
+    jpeg_bytes = await fetch_compressed_avatar(url)
+    if not jpeg_bytes:
+        return {"ok": False, "blank": True, "dataUrl": ""}
+    b64 = base64.b64encode(jpeg_bytes).decode("ascii")
+    return {"ok": True, "dataUrl": f"data:image/jpeg;base64,{b64}", "bytes": len(jpeg_bytes)}
+
+
+@app.get("/avatar-img")
+async def avatar_image(url: str = Query(..., min_length=10, max_length=512)):
+    jpeg_bytes = await fetch_compressed_avatar(url)
+    if not jpeg_bytes:
+        raise HTTPException(status_code=404, detail="No avatar")
+    return Response(
+        content=jpeg_bytes,
+        media_type="image/jpeg",
+        headers={
+            "Cache-Control": "public, max-age=604800",
+            "Access-Control-Allow-Origin": "*",
+        },
+    )
+
+
 @app.post("/eval")
 async def eval_single_fen(req: EvalFenRequest):
     try:
@@ -1491,6 +1799,10 @@ async def eval_single_fen(req: EvalFenRequest):
     if cached is not None:
         return format_eval_resp(cached)
 
+    mcached = await mongo_fetch_one(board, min_depth=target_d, need_second=False)
+    if mcached is not None:
+        return format_eval_resp(mcached)
+
     syz = await fetch_syzygy_tablebase(board)
     if syz is not None:
         return format_eval_resp(syz)
@@ -1500,6 +1812,10 @@ async def eval_single_fen(req: EvalFenRequest):
         return format_eval_resp(cloud)
 
     ev = await eval_with_stockfish(board, depth=target_d, multi_pv=1, time_cap=0.60, use_cache=False)
+    if mongo_ready and can_use_position_cache(board):
+        key = board_epd_key(board)
+        if key in fen_cache:
+            asyncio.create_task(mongo_save_entries_bg([(key, dict(fen_cache[key]))]))
     return format_eval_resp(ev)
 
 
@@ -1551,6 +1867,10 @@ async def analyze_game_sse(req: AnalyzeRequest):
             evals: List[Dict[str, Any]] = []
             consecutive_cloud_misses = 0
 
+            # Single-query MongoDB batch prefetch into RAM fen_cache (~50-120ms for whole game!)
+            await mongo_prefetch_boards(boards)
+            mongo_dirty_keys: Set[str] = set()
+
             # ---------------- PASS 1: Fast Sweep + Terminal + Cache + Syzygy + Cloud ----------------
             for ply, bd in enumerate(boards):
                 ev = check_terminal_board(bd, depth=pass1_depth)
@@ -1576,6 +1896,10 @@ async def analyze_game_sse(req: AnalyzeRequest):
                         time_cap=pass1_time,
                         use_cache=False,
                     )
+                    if mongo_ready and can_use_position_cache(bd):
+                        mongo_dirty_keys.add(board_epd_key(bd))
+                elif ev.get("source") in ("cloud", "syzygy") and mongo_ready and can_use_position_cache(bd):
+                    mongo_dirty_keys.add(board_epd_key(bd))
 
                 evals.append(ev)
                 pct = round(((ply + 1) / total_positions) * 84)
@@ -1616,6 +1940,8 @@ async def analyze_game_sse(req: AnalyzeRequest):
                     use_cache=True,
                 )
                 evals[c_ply] = deep_ev
+                if mongo_ready and can_use_position_cache(bd):
+                    mongo_dirty_keys.add(board_epd_key(bd))
                 pct = 84 + round(((idx_c + 1) / total_crit) * 14)
                 mover = "w" if (c_ply > 0 and boards[c_ply - 1].turn == chess.WHITE) else "b"
                 # Note: eval=None keeps frontend liveEvals array length exact during Pass 2
@@ -1650,6 +1976,11 @@ async def analyze_game_sse(req: AnalyzeRequest):
                 black_rating=req.blackRating,
                 rejected_brilliant_plies=rejected_brilliants,
             )
+            if mongo_ready and mongo_dirty_keys:
+                batch_items = [(k, dict(fen_cache[k])) for k in mongo_dirty_keys if k in fen_cache]
+                if batch_items:
+                    asyncio.create_task(mongo_save_entries_bg(batch_items))
+
             STATS["totalGamesAnalyzed"] += 1
             yield f"event: done\ndata: {json.dumps({'report': report})}\n\n"
         except Exception as exc:
