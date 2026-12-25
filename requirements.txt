@@ -3,3 +3,5 @@ uvicorn[standard]==0.32.1
 python-chess==1.999
 httpx==0.28.1
 edge-tts>=7.0.0
+Pillow>=10.0.0
+pymongo[srv]>=4.6.0
