@@ -10,24 +10,18 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 import chess
 import chess.engine
 import httpx
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
+
+try:
+    import edge_tts
+except ImportError:
+    edge_tts = None
 
 from openings_book import EXTRA_OPENINGS, start_lichess_loader
 
-# ---------------------------------------------------------------------------
-# W Chess — Native Stockfish 19 NNUE Game Review & Branch Eval Server (v2.0)
-# Designed for Render Free Tier (512 MB RAM, 0.1 CPU):
-#   - 2-Pass Adaptive Search (fast depth-11 sweep + deep sniper on turning points)
-#   - In-Memory LRU FEN Transposition Cache (zero external deps, ~2-4 MB RAM)
-#   - 7-Piece Syzygy Endgame Tablebase API (tablebase.lichess.ovh) + fallback
-#   - Lichess Cloud Eval Hybrid + 4,000+ ECO Opening Book (exact book-ply match)
-#   - 6-Gate PV-Verified SEE Brilliant Detector
-#   - Clean SAN Coach Messages & SAN Principal Variations
-#   - 3-Fold Repetition & 50-Move Rule Awareness + Exact Promotion Matching
-#   - Elo-Anchored, Complexity-Adjusted Game Rating + Lichess Harmonic Accuracy
 # ---------------------------------------------------------------------------
 
 STOCKFISH_PATH = os.environ.get("STOCKFISH_PATH") or shutil.which("stockfish") or "/usr/local/bin/stockfish"
@@ -36,6 +30,11 @@ ENGINE_HASH_MB = int(os.environ.get("SF_HASH_MB", "32"))
 USE_LICHESS_CLOUD = os.environ.get("USE_LICHESS_CLOUD", "1") == "1"
 USE_SYZYGY = os.environ.get("USE_SYZYGY", "1") == "1"
 FEN_CACHE_MAX = int(os.environ.get("FEN_CACHE_MAX", "2500"))
+TTS_CACHE_MAX = int(os.environ.get("TTS_CACHE_MAX", "140"))
+TTS_VOICES = {
+    "female": ("en-US-JennyNeural", "en-US-AriaNeural"),
+    "male": ("en-US-AndrewNeural", "en-US-GuyNeural"),
+}
 
 PIECE_VAL = {
     chess.PAWN: 1,
@@ -212,6 +211,8 @@ STATS = {
     "syzygyHits": 0,
     "cacheHits": 0,
     "engineEvals": 0,
+    "ttsHits": 0,
+    "ttsCacheHits": 0,
     "queueWaiting": 0,
 }
 
@@ -223,7 +224,8 @@ http_client: Optional[httpx.AsyncClient] = None
 
 # Bounded LRU cache: epd_key -> evaluation dict (~2-4 MB max at 2,500 entries)
 fen_cache: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
-
+# Bounded LRU MP3 cache: (voice_key, normalized_text) -> mp3 bytes (~2-3 MB max)
+tts_cache: "OrderedDict[Tuple[str, str], bytes]" = OrderedDict()
 
 def board_epd_key(board: chess.Board) -> str:
     """Position key ignoring halfmove/fullmove counters so transpositions hit cache."""
@@ -1391,14 +1393,73 @@ async def health():
         "status": "ok",
         "engine": engine_name,
         "engineReady": ready,
+        "ttsReady": edge_tts is not None,
         "threads": ENGINE_THREADS,
         "hashMb": ENGINE_HASH_MB,
         "uptimeSec": int(time.time() - START_TIME),
         "openingsLoaded": len(OPENINGS),
         "cacheSize": len(fen_cache),
+        "ttsCacheSize": len(tts_cache),
         **STATS,
     }
 
+
+async def synthesize_tts_mp3(text: str, voice_mode: str) -> bytes:
+    if edge_tts is None:
+        raise HTTPException(status_code=503, detail="edge-tts not installed")
+    clean = " ".join(str(text or "").strip().split())[:220]
+    if not clean:
+        raise HTTPException(status_code=400, detail="Empty text")
+    v_key = "male" if str(voice_mode).lower() == "male" else "female"
+    cache_key = (v_key, clean)
+
+    cached = tts_cache.get(cache_key)
+    if cached is not None:
+        tts_cache.move_to_end(cache_key)
+        STATS["ttsCacheHits"] += 1
+        return cached
+
+    voices = TTS_VOICES[v_key]
+    last_err: Optional[Exception] = None
+    for voice_name in voices:
+        try:
+            async def _gen() -> bytes:
+                comm = edge_tts.Communicate(clean, voice_name, rate="+4%")
+                chunks: List[bytes] = []
+                async for item in comm.stream():
+                    if item.get("type") == "audio" and item.get("data"):
+                        chunks.append(item["data"])
+                return b"".join(chunks)
+
+            audio_bytes = await asyncio.wait_for(_gen(), timeout=6.0)
+            if audio_bytes:
+                tts_cache[cache_key] = audio_bytes
+                tts_cache.move_to_end(cache_key)
+                while len(tts_cache) > TTS_CACHE_MAX:
+                    tts_cache.popitem(last=False)
+                STATS["ttsHits"] += 1
+                return audio_bytes
+        except Exception as exc:
+            last_err = exc
+            continue
+
+    raise HTTPException(status_code=502, detail=f"TTS failed: {last_err}")
+
+
+@app.get("/tts")
+async def tts_get(
+    text: str = Query(..., min_length=1, max_length=240),
+    voice: str = Query("female"),
+):
+    mp3 = await synthesize_tts_mp3(text, voice)
+    return Response(
+        content=mp3,
+        media_type="audio/mpeg",
+        headers={
+            "Cache-Control": "public, max-age=86400",
+            "Access-Control-Allow-Origin": "*",
+        },
+    )
 
 @app.post("/eval")
 async def eval_single_fen(req: EvalFenRequest):
