@@ -1124,6 +1124,109 @@ async def eval_with_stockfish(
 # 2-Pass Critical Position Selector & Gate-6 Brilliant Verifier
 # ---------------------------------------------------------------------------
 
+def classify_live_pass1_ply(
+    ply: int,
+    boards: List[chess.Board],
+    parsed_moves: List[chess.Move],
+    evals: List[Dict[str, Any]],
+    opening_name: str,
+    opening_plies: int,
+) -> str:
+    """Zero-overhead (<0.1ms) real-data move classification during Pass 1 SSE streaming."""
+    if ply <= 0 or ply >= len(evals):
+        return ""
+    i = ply - 1
+    board_b = boards[i]
+    board_a = boards[ply]
+    mv = parsed_moves[i]
+    mover_bool = board_b.turn
+    mover = "w" if mover_bool == chess.WHITE else "b"
+    before = evals[i]
+    after = evals[ply]
+
+    wp_b_w = win_prob_white(before["whiteCp"], before["whiteMate"])
+    wp_a_w = win_prob_white(after["whiteCp"], after["whiteMate"])
+    wp_b = wp_b_w if mover == "w" else (100.0 - wp_b_w)
+    wp_a = wp_a_w if mover == "w" else (100.0 - wp_a_w)
+    wp_loss = max(0.0, wp_b - wp_a)
+
+    wp_sec_gap: Optional[float] = None
+    if before.get("secondCp") is not None or before.get("secondMate") is not None:
+        wp_sec_w = win_prob_white(before.get("secondCp"), before.get("secondMate"))
+        wp_sec = wp_sec_w if mover == "w" else (100.0 - wp_sec_w)
+        wp_sec_gap = max(0.0, wp_b - wp_sec)
+
+    cap_p = board_b.piece_at(mv.to_square)
+    if cap_p is None and board_b.is_en_passant(mv):
+        cap_val = 1
+    else:
+        cap_val = PIECE_VAL.get(cap_p.piece_type, 0) if cap_p else 0
+
+    best_before = before.get("bestMove") or ""
+    is_best = bool(best_before and mv.uci().lower() == best_before.lower())
+
+    after_mate = after.get("whiteMate")
+    before_mate = before.get("whiteMate")
+    is_mate_by_mover = board_a.is_checkmate() and (
+        (mover == "w" and board_a.turn == chess.BLACK)
+        or (mover == "b" and board_a.turn == chess.WHITE)
+    )
+    is_forced_mate = is_mate_by_mover or (
+        after_mate is not None
+        and ((mover == "w" and after_mate > 0) or (mover == "b" and after_mate < 0))
+    )
+    found_new_mate = is_forced_mate and not (
+        before_mate is not None
+        and ((mover == "w" and before_mate > 0) or (mover == "b" and before_mate < 0))
+    )
+
+    if opening_name and ply <= opening_plies and wp_loss <= 4.0:
+        return "book"
+    if opening_name and ply <= min(12, opening_plies + 2) and before.get("source") == "cloud" and wp_loss <= 1.8:
+        return "book"
+
+    if ply > 4:
+        passed_1_5, _ = check_brilliant_gates_1_to_5(
+            board_before=board_b,
+            board_after=board_a,
+            move=mv,
+            mover_color=mover_bool,
+            captured_val=cap_val,
+            is_best=is_best,
+            wp_before=wp_b,
+            wp_after=wp_a,
+            wp_loss=wp_loss,
+            wp_second_gap=wp_sec_gap,
+            is_forced_mate=is_forced_mate,
+        )
+        if passed_1_5:
+            return "brilliant"
+
+    if (
+        ply > 6
+        and (is_best or wp_loss <= 1.2)
+        and wp_a >= 45.0
+        and (
+            (wp_sec_gap is not None and wp_sec_gap >= 14.0)
+            or (found_new_mate and (wp_sec_gap is None or wp_sec_gap >= 8.0))
+        )
+    ):
+        return "great"
+    if is_best or wp_loss <= 1.6:
+        return "best"
+    if wp_loss <= 4.8:
+        return "excellent"
+    if wp_loss <= 9.5:
+        return "good"
+    if wp_loss <= 16.0:
+        return "inaccuracy"
+    if wp_b >= 78.0 and wp_a <= 56.0:
+        return "miss"
+    if wp_loss <= 25.0:
+        return "mistake"
+    return "blunder"
+
+
 def select_critical_plies(
     boards: List[chess.Board],
     parsed_moves: List[chess.Move],
@@ -1866,6 +1969,10 @@ async def analyze_game_sse(req: AnalyzeRequest):
             total_positions = len(boards)
             evals: List[Dict[str, Any]] = []
             consecutive_cloud_misses = 0
+            uci_moves_all = [m.uci() for m in parsed_moves]
+            live_opening, live_opening_plies = (
+                detect_opening(uci_moves_all) if start_fen == chess.STARTING_FEN else ("", 0)
+            )
 
             # Single-query MongoDB batch prefetch into RAM fen_cache (~50-120ms for whole game!)
             await mongo_prefetch_boards(boards)
@@ -1904,12 +2011,22 @@ async def analyze_game_sse(req: AnalyzeRequest):
                 evals.append(ev)
                 pct = round(((ply + 1) / total_positions) * 84)
                 mover = "w" if (ply > 0 and boards[ply - 1].turn == chess.WHITE) else "b"
+                live_cls = classify_live_pass1_ply(
+                    ply=ply,
+                    boards=boards,
+                    parsed_moves=parsed_moves,
+                    evals=evals,
+                    opening_name=live_opening,
+                    opening_plies=live_opening_plies,
+                )
                 payload = {
                     "ply": ply,
                     "total": total_positions - 1,
                     "pct": pct,
                     "san": san_moves[ply - 1] if ply > 0 else "",
                     "mover": mover,
+                    "cls": live_cls,
+                    "opening": live_opening if ply == 0 else "",
                     "eval": {
                         "whiteCp": ev["whiteCp"],
                         "whiteMate": ev["whiteMate"],
