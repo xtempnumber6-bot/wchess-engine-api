@@ -25,9 +25,11 @@ except ImportError:
     edge_tts = None
 
 try:
-    from PIL import Image, ImageOps
+    from PIL import Image, ImageDraw, ImageFont, ImageOps
 except ImportError:
     Image = None
+    ImageDraw = None
+    ImageFont = None
     ImageOps = None
 
 try:
@@ -59,6 +61,7 @@ USE_SYZYGY = os.environ.get("USE_SYZYGY", "1") == "1"
 FEN_CACHE_MAX = int(os.environ.get("FEN_CACHE_MAX", "2500"))
 TTS_CACHE_MAX = int(os.environ.get("TTS_CACHE_MAX", "140"))
 AVATAR_CACHE_MAX = int(os.environ.get("AVATAR_CACHE_MAX", "260"))
+CARD_CACHE_MAX = int(os.environ.get("CARD_CACHE_MAX", "90"))
 TTS_VOICES = {
     "female": ("en-US-JennyNeural", "en-US-AriaNeural"),
     "male": ("en-US-AndrewNeural", "en-US-GuyNeural"),
@@ -268,6 +271,8 @@ fen_cache: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
 tts_cache: "OrderedDict[Tuple[str, str], bytes]" = OrderedDict()
 # Bounded LRU Avatar cache: url -> compressed 64x64 JPEG bytes (or b"" if blank/invalid)
 avatar_cache: "OrderedDict[str, bytes]" = OrderedDict()
+# Bounded LRU Analysis Card PNG cache (~3-4 MB max at 90 cards)
+card_cache: "OrderedDict[str, bytes]" = OrderedDict()
 
 
 def board_epd_key(board: chess.Board) -> str:
@@ -1762,6 +1767,219 @@ async def avatar_image(url: str = Query(..., min_length=10, max_length=512)):
     return Response(
         content=jpeg_bytes,
         media_type="image/jpeg",
+        headers={
+            "Cache-Control": "public, max-age=604800",
+            "Access-Control-Allow-Origin": "*",
+        },
+    )
+
+
+FONT_PATHS_BOLD = (
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+)
+FONT_PATHS_REG = (
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+)
+_FONT_CACHE: Dict[Tuple[int, bool], Any] = {}
+
+
+def _load_card_font(size: int, bold: bool = False):
+    key = (size, bold)
+    if key in _FONT_CACHE:
+        return _FONT_CACHE[key]
+    font_obj = None
+    for p in (FONT_PATHS_BOLD if bold else FONT_PATHS_REG):
+        if os.path.exists(p):
+            try:
+                font_obj = ImageFont.truetype(p, size)
+                break
+            except Exception:
+                pass
+    if font_obj is None:
+        try:
+            font_obj = ImageFont.load_default(size=size)
+        except Exception:
+            font_obj = ImageFont.load_default()
+    _FONT_CACHE[key] = font_obj
+    return font_obj
+
+
+def _fit_text(draw, text: str, font, max_w: int) -> str:
+    s = " ".join(str(text or "").strip().split())
+    if not s:
+        return ""
+    if draw.textlength(s, font=font) <= max_w:
+        return s
+    while len(s) > 1 and draw.textlength(s + "...", font=font) > max_w:
+        s = s[:-1]
+    return s + "..."
+
+
+def _parse_counts_csv(raw: str) -> Tuple[int, int, int, int, int, int]:
+    parts = [p.strip() for p in str(raw or "").split(",")]
+    vals = []
+    for i in range(6):
+        try:
+            vals.append(max(0, min(999, int(parts[i]))))
+        except Exception:
+            vals.append(0)
+    return (vals[0], vals[1], vals[2], vals[3], vals[4], vals[5])
+
+
+def _render_analysis_card_sync(
+    w_name: str,
+    b_name: str,
+    w_elo: int,
+    b_elo: int,
+    w_acc: float,
+    b_acc: float,
+    w_perf: int,
+    b_perf: int,
+    result_text: str,
+    tc_text: str,
+    opening: str,
+    depth: int,
+    w_counts: Tuple[int, int, int, int, int, int],
+    b_counts: Tuple[int, int, int, int, int, int],
+) -> bytes:
+    W, H = 800, 440
+    img = Image.new("RGB", (W, H), "#0b1120")
+    d = ImageDraw.Draw(img)
+
+    d.rectangle([0, 0, W, 5], fill="#4f46e5")
+
+    f_brand = _load_card_font(18, bold=True)
+    f_pill = _load_card_font(15, bold=True)
+    f_name = _load_card_font(25, bold=True)
+    f_sub = _load_card_font(15, bold=False)
+    f_acc = _load_card_font(44, bold=True)
+    f_lbl = _load_card_font(13, bold=True)
+    f_cnt = _load_card_font(16, bold=True)
+    f_foot = _load_card_font(14, bold=False)
+
+    d.text((28, 22), "W CHESS", fill="#f8fafc", font=f_brand)
+    d.text((124, 22), "GAME REVIEW", fill="#818cf8", font=f_brand)
+
+    tc_lbl = _fit_text(d, tc_text or "Live Chess", f_pill, 195)
+    tc_w = int(d.textlength(tc_lbl, font=f_pill)) + 26
+    d.rounded_rectangle([W - 28 - tc_w, 18, W - 28, 48], radius=15, fill="#1e293b", outline="#334155", width=1)
+    d.text((W - 28 - tc_w + 13, 24), tc_lbl, fill="#cbd5e1", font=f_pill)
+
+    res_lbl = _fit_text(d, result_text or "Match Completed", f_pill, 520)
+    res_w = int(d.textlength(res_lbl, font=f_pill)) + 32
+    rx0 = (W - res_w) // 2
+    d.rounded_rectangle([rx0, 62, rx0 + res_w, 94], radius=16, fill="#172554", outline="#3b82f6", width=1)
+    d.text((rx0 + 16, 69), res_lbl, fill="#bfdbfe", font=f_pill)
+
+    card_y0, card_y1 = 110, 294
+    cards = [
+        (28, 386, True, w_name, w_elo, w_acc, w_perf),
+        (414, 772, False, b_name, b_elo, b_acc, b_perf),
+    ]
+    for x0, x1, is_w, name, elo, acc, perf in cards:
+        d.rounded_rectangle([x0, card_y0, x1, card_y1], radius=16, fill="#111827", outline="#263248", width=2)
+        cx, cy = x0 + 26, card_y0 + 30
+        if is_w:
+            d.ellipse([cx - 10, cy - 10, cx + 10, cy + 10], fill="#f8fafc", outline="#94a3b8", width=2)
+        else:
+            d.ellipse([cx - 10, cy - 10, cx + 10, cy + 10], fill="#0f172a", outline="#e2e8f0", width=2)
+
+        disp_name = _fit_text(d, name or ("White" if is_w else "Black"), f_name, (x1 - x0) - 64)
+        d.text((x0 + 46, card_y0 + 15), disp_name, fill="#f8fafc", font=f_name)
+        d.text((x0 + 46, card_y0 + 47), f"{'White' if is_w else 'Black'}  •  Elo {elo}", fill="#94a3b8", font=f_sub)
+        d.line([(x0 + 18, card_y0 + 76), (x1 - 18, card_y0 + 76)], fill="#1e293b", width=1)
+
+        acc_val = max(0.0, min(100.0, float(acc)))
+        acc_str = f"{acc_val:.1f}%"
+        acc_col = "#4ade80" if acc_val >= 85 else ("#60a5fa" if acc_val >= 70 else ("#fbbf24" if acc_val >= 55 else "#f87171"))
+        d.text((x0 + 22, card_y0 + 88), "ACCURACY", fill="#64748b", font=f_lbl)
+        d.text((x0 + 20, card_y0 + 108), acc_str, fill=acc_col, font=f_acc)
+
+        bx0, bx1 = x1 - 134, x1 - 18
+        d.rounded_rectangle([bx0, card_y0 + 92, bx1, card_y0 + 162], radius=12, fill="#1e293b", outline="#334155", width=1)
+        d.text((bx0 + 14, card_y0 + 102), "GAME ELO", fill="#94a3b8", font=f_lbl)
+        d.text((bx0 + 14, card_y0 + 125), str(perf or elo), fill="#f8fafc", font=f_name)
+
+    d.ellipse([382, 184, 418, 220], fill="#1e293b", outline="#475569", width=2)
+    vw = d.textlength("VS", font=f_lbl)
+    d.text((400 - vw / 2, 195), "VS", fill="#cbd5e1", font=f_lbl)
+
+    strip_y0, strip_y1 = 310, 382
+    d.rounded_rectangle([28, strip_y0, W - 28, strip_y1], radius=14, fill="#111827", outline="#1e293b", width=1)
+    cls_meta = (
+        ("Brilliant", "#22d3ee"),
+        ("Great", "#38bdf8"),
+        ("Best", "#4ade80"),
+        ("Inacc.", "#facc15"),
+        ("Mistake", "#fb923c"),
+        ("Blunder", "#f87171"),
+    )
+    col_w = (W - 56) / len(cls_meta)
+    for idx, (label, col) in enumerate(cls_meta):
+        cx = int(28 + idx * col_w + col_w / 2)
+        lw = d.textlength(label, font=f_lbl)
+        tx = int(cx - (lw + 14) / 2)
+        d.ellipse([tx, strip_y0 + 14, tx + 9, strip_y0 + 23], fill=col)
+        d.text((tx + 14, strip_y0 + 11), label, fill="#94a3b8", font=f_lbl)
+
+        pair_txt = f"{w_counts[idx]}  /  {b_counts[idx]}"
+        pw = d.textlength(pair_txt, font=f_cnt)
+        d.text((cx - pw / 2, strip_y0 + 38), pair_txt, fill="#f8fafc", font=f_cnt)
+
+    op_lbl = _fit_text(d, f"Opening: {opening}" if opening else "Live Chess Match", f_foot, 480)
+    d.text((30, 401), op_lbl, fill="#94a3b8", font=f_foot)
+    right_foot = f"Stockfish 19 • D{depth}  |  @W_chessbot"
+    rf_w = d.textlength(right_foot, font=f_foot)
+    d.text((W - 30 - rf_w, 401), right_foot, fill="#64748b", font=f_foot)
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
+
+
+@app.api_route("/analysis-card", methods=["GET", "HEAD"])
+async def analysis_card_png(
+    wn: str = Query("White", max_length=40),
+    bn: str = Query("Black", max_length=40),
+    we: int = Query(1500, ge=100, le=3500),
+    be: int = Query(1500, ge=100, le=3500),
+    wa: float = Query(0.0, ge=0.0, le=100.0),
+    ba: float = Query(0.0, ge=0.0, le=100.0),
+    wp: int = Query(1500, ge=100, le=3500),
+    bp: int = Query(1500, ge=100, le=3500),
+    res: str = Query("Match Completed", max_length=90),
+    tc: str = Query("Live", max_length=32),
+    op: str = Query("", max_length=80),
+    d: int = Query(14, ge=8, le=20),
+    wc: str = Query("0,0,0,0,0,0", max_length=32),
+    bc: str = Query("0,0,0,0,0,0", max_length=32),
+):
+    if Image is None or ImageDraw is None:
+        raise HTTPException(status_code=503, detail="Pillow not installed")
+
+    cache_key = f"{wn}|{bn}|{we}|{be}|{wa:.1f}|{ba:.1f}|{wp}|{bp}|{res}|{tc}|{op}|{d}|{wc}|{bc}"
+    png = card_cache.get(cache_key)
+    if png is None:
+        png = await asyncio.to_thread(
+            _render_analysis_card_sync,
+            wn, bn, we, be, wa, ba, wp, bp, res, tc, op, d,
+            _parse_counts_csv(wc),
+            _parse_counts_csv(bc),
+        )
+        card_cache[cache_key] = png
+        card_cache.move_to_end(cache_key)
+        while len(card_cache) > CARD_CACHE_MAX:
+            card_cache.popitem(last=False)
+    else:
+        card_cache.move_to_end(cache_key)
+
+    return Response(
+        content=png,
+        media_type="image/png",
         headers={
             "Cache-Control": "public, max-age=604800",
             "Access-Control-Allow-Origin": "*",
