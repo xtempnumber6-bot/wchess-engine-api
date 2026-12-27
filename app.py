@@ -1,10 +1,12 @@
 import asyncio
 import base64
+import heapq
 import io
 import json
 import math
 import os
 import random
+import re
 import shutil
 import time
 from collections import OrderedDict
@@ -14,6 +16,7 @@ from urllib.parse import urlparse
 
 import chess
 import chess.engine
+import chess.pgn
 import httpx
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -252,9 +255,58 @@ STATS = {
     "avatarHits": 0,
     "avatarCacheHits": 0,
     "queueWaiting": 0,
+    "fairplayScans": 0,
 }
 
-engine_lock = asyncio.Lock()
+
+class PriorityEngineLock:
+    """Priority async lock so live Bot moves (0) & branch evals (1) & Game Review (2)
+    always preempt background PGN Cheat Detection (3) on Render Free 0.1 CPU."""
+
+    def __init__(self) -> None:
+        self._locked = False
+        self._waiters: List[Tuple[int, int, asyncio.Future]] = []
+        self._seq = 0
+
+    def acquire(self, priority: int = 2):
+        lock = self
+
+        class _Ctx:
+            async def __aenter__(self_ctx):
+                if not lock._locked and not lock._waiters:
+                    lock._locked = True
+                    return
+                loop = asyncio.get_running_loop()
+                fut = loop.create_future()
+                lock._seq += 1
+                heapq.heappush(lock._waiters, (priority, lock._seq, fut))
+                try:
+                    await fut
+                except BaseException:
+                    if not fut.done():
+                        fut.cancel()
+                    raise
+
+            async def __aexit__(self_ctx, exc_type, exc, tb):
+                while lock._waiters:
+                    _, _, nxt = heapq.heappop(lock._waiters)
+                    if not nxt.done():
+                        nxt.set_result(True)
+                        return
+                lock._locked = False
+
+        return _Ctx()
+
+    async def __aenter__(self):
+        self._default_ctx = self.acquire(priority=2)
+        return await self._default_ctx.__aenter__()
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return await self._default_ctx.__aexit__(exc_type, exc, tb)
+
+
+engine_lock = PriorityEngineLock()
+fairplay_job_sem = asyncio.Semaphore(1)
 engine_transport = None
 engine_instance: Optional[chess.engine.UciProtocol] = None
 engine_name = "Stockfish"
@@ -1061,6 +1113,7 @@ async def eval_with_stockfish(
     multi_pv: int = 2,
     time_cap: float = 0.85,
     use_cache: bool = True,
+    priority: int = 2,
 ) -> Dict[str, Any]:
     term = check_terminal_board(board, depth=depth)
     if term is not None:
@@ -1074,7 +1127,7 @@ async def eval_with_stockfish(
     legal_cnt = board.legal_moves.count()
     actual_mpv = min(multi_pv, max(1, legal_cnt))
 
-    async with engine_lock:
+    async with engine_lock.acquire(priority=priority):
         eng = await ensure_engine()
         limit = chess.engine.Limit(depth=depth, time=time_cap)
         infos = await eng.analyse(board, limit, multipv=actual_mpv)
@@ -1944,7 +1997,7 @@ async def eval_single_fen(req: EvalFenRequest):
     if cloud is not None:
         return format_eval_resp(cloud)
 
-    ev = await eval_with_stockfish(board, depth=target_d, multi_pv=1, time_cap=0.60, use_cache=False)
+    ev = await eval_with_stockfish(board, depth=target_d, multi_pv=1, time_cap=0.60, use_cache=False, priority=1)
     if mongo_ready and can_use_position_cache(board):
         key = board_epd_key(board)
         if key in fen_cache:
@@ -2009,7 +2062,7 @@ async def pick_human_bot_move(req: BotMoveRequest):
     depth = 7 if eff_elo < 1200 else (8 if eff_elo < 1600 else (9 if eff_elo < 1950 else 10))
     time_cap = 0.08 if eff_elo < 1500 else 0.14
 
-    async with engine_lock:
+    async with engine_lock.acquire(priority=0):
         eng = await ensure_engine()
         infos = await eng.analyse(board, chess.engine.Limit(depth=depth, time=time_cap), multipv=mpv)
 
@@ -2261,6 +2314,852 @@ async def analyze_game_sse(req: AnalyzeRequest):
             yield f"event: error\ndata: {json.dumps({'error': str(exc)})}\n\n"
         finally:
             STATS["queueWaiting"] = max(0, STATS["queueWaiting"] - 1)
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# EXTERNAL PGN FORENSIC FAIR-PLAY / CHEAT DETECTION ENGINE (Bullet / HyperBullet / All Speeds)
+# ---------------------------------------------------------------------------
+
+CLK_REGEX = re.compile(r"\[%clk\s+(\d+):(\d{2}):(\d{2}(?:\.\d+)?)\]|\[%clk\s+(\d+):(\d{2}(?:\.\d+)?)\]")
+
+
+class FairplayGameRequest(BaseModel):
+    pgn: str = Field(..., min_length=8, max_length=60000)
+    gameIndex: int = Field(default=0, ge=0, le=20)
+    totalGames: int = Field(default=1, ge=1, le=10)
+
+
+def parse_pgn_time_control(tc_str: str) -> Tuple[int, int, str]:
+    raw = str(tc_str or "").strip()
+    if not raw or raw in ("-", "?"):
+        return 0, 0, "Unknown"
+    m = re.match(r"^(\d+)(?:\+(\d+))?$", raw)
+    if m:
+        base = int(m.group(1))
+        inc = int(m.group(2) or 0)
+    else:
+        m2 = re.match(r"^(\d+(?:\.\d+)?)/(\d+)(?:\+(\d+))?$", raw)
+        if m2 and float(m2.group(2)) > 0:
+            base = int(round((float(m2.group(1)) / float(m2.group(2))) * 60))
+            inc = int(m2.group(3) or 0)
+        else:
+            return 0, 0, "Unknown"
+
+    if base <= 0:
+        return 0, inc, "Unlimited"
+    if base <= 30:
+        speed = "HyperBullet"
+    elif base <= 120:
+        speed = "Bullet"
+    elif base <= 300:
+        speed = "Blitz"
+    elif base <= 900:
+        speed = "Rapid"
+    else:
+        speed = "Classical"
+    return base, inc, speed
+
+
+def extract_clk_seconds(comment: str) -> Optional[float]:
+    if not comment or "%clk" not in comment:
+        return None
+    m = CLK_REGEX.search(comment)
+    if not m:
+        return None
+    try:
+        if m.group(1) is not None:
+            return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+        if m.group(4) is not None:
+            return int(m.group(4)) * 60 + float(m.group(5))
+    except Exception:
+        return None
+    return None
+
+
+def parse_int_elo(raw: Any, default: int = 1500) -> Tuple[int, bool]:
+    s = str(raw or "").strip()
+    if s.isdigit():
+        v = int(s)
+        if 300 <= v <= 3500:
+            return v, True
+    return default, False
+
+
+def spearman_corr(xs: List[float], ys: List[float]) -> Optional[float]:
+    n = len(xs)
+    if n < 6 or n != len(ys):
+        return None
+
+    def _ranks(arr: List[float]) -> List[float]:
+        indexed = sorted(enumerate(arr), key=lambda t: t[1])
+        ranks = [0.0] * n
+        i = 0
+        while i < n:
+            j = i
+            while j + 1 < n and indexed[j + 1][1] == indexed[i][1]:
+                j += 1
+            avg_r = (i + j) / 2.0 + 1.0
+            for k in range(i, j + 1):
+                ranks[indexed[k][0]] = avg_r
+            i = j + 1
+        return ranks
+
+    rx = _ranks(xs)
+    ry = _ranks(ys)
+    mx = sum(rx) / n
+    my = sum(ry) / n
+    num = sum((a - mx) * (b - my) for a, b in zip(rx, ry))
+    dx = math.sqrt(sum((a - mx) ** 2 for a in rx))
+    dy = math.sqrt(sum((b - my) ** 2 for b in ry))
+    if dx < 1e-9 or dy < 1e-9:
+        return 0.0
+    return round(num / (dx * dy), 3)
+
+
+def expected_human_baselines(elo: int, speed: str) -> Tuple[float, float]:
+    """Expected human (ACPL, weighted Top-1%) calibrated by Elo & time control."""
+    clamped = max(600, min(2800, elo))
+    # Base Rapid/Blitz curve
+    exp_acpl = max(14.0, 128.0 - (clamped - 600) * 0.049)
+    exp_top1 = min(69.0, 26.0 + (clamped - 600) * 0.0195)
+    # Bullet & HyperBullet naturally increase human ACPL and lower Top-1
+    if speed == "HyperBullet":
+        exp_acpl *= 1.48
+        exp_top1 *= 0.80
+    elif speed == "Bullet":
+        exp_acpl *= 1.24
+        exp_top1 *= 0.88
+    elif speed == "Blitz":
+        exp_acpl *= 1.08
+        exp_top1 *= 0.95
+    return round(exp_acpl, 1), round(exp_top1, 1)
+
+
+async def eval_fairplay_multipv(
+    board: chess.Board,
+    depth: int = 11,
+    multi_pv: int = 4,
+    time_cap: float = 0.25,
+) -> Dict[str, Any]:
+    term = check_terminal_board(board, depth=depth)
+    if term is not None:
+        return {
+            "whiteCp": term["whiteCp"],
+            "whiteMate": term["whiteMate"],
+            "depth": depth,
+            "moves": [],
+            "source": "terminal",
+        }
+
+    legal_cnt = board.legal_moves.count()
+    actual_mpv = min(multi_pv, max(1, legal_cnt))
+
+    async with engine_lock.acquire(priority=3):
+        eng = await ensure_engine()
+        infos = await eng.analyse(
+            board,
+            chess.engine.Limit(depth=depth, time=time_cap),
+            multipv=actual_mpv,
+        )
+
+    if isinstance(infos, dict):
+        infos = [infos]
+
+    stm = board.turn
+    parsed_pvs: List[Dict[str, Any]] = []
+    top_white_cp = 0
+    top_white_mate = None
+    top_depth = depth
+
+    for idx_i, info in enumerate(infos):
+        sc = info.get("score")
+        pv_list = info.get("pv") or []
+        if not pv_list:
+            continue
+        uci = pv_list[0].uci()
+        mover_cp = 0
+        w_cp = 0
+        w_mate = None
+        if sc is not None:
+            pov_m = sc.pov(stm)
+            if pov_m.is_mate():
+                mm = pov_m.mate()
+                mover_cp = 9999 if (mm is not None and mm > 0) else -9999
+            else:
+                mover_cp = pov_m.score(mate_score=9999) or 0
+            pov_w = sc.white()
+            if pov_w.is_mate():
+                wm = pov_w.mate()
+                w_mate = wm
+                w_cp = 9999 if (wm is not None and wm > 0) else -9999
+            else:
+                w_cp = pov_w.score(mate_score=9999) or 0
+
+        if idx_i == 0:
+            top_white_cp = int(w_cp)
+            top_white_mate = w_mate
+            top_depth = int(info.get("depth", depth))
+
+        parsed_pvs.append({"uci": uci, "cp": int(mover_cp)})
+
+    STATS["engineEvals"] += 1
+    return {
+        "whiteCp": top_white_cp,
+        "whiteMate": top_white_mate,
+        "depth": top_depth,
+        "moves": parsed_pvs,
+        "legalCount": legal_cnt,
+        "source": "stockfish",
+    }
+
+
+def score_fairplay_side(raw: Dict[str, Any], speed: str, elo: int, has_elo: bool) -> Dict[str, Any]:
+    """8-Signal Forensic Fair-Play Scorer with False-Positive Shield."""
+    n = int(raw.get("nonTrivial", 0))
+    total_w = float(raw.get("totalWeight", 0.0))
+    w_top1 = float(raw.get("weightedTop1", 0.0))
+    w_top2 = float(raw.get("weightedTop2", 0.0))
+    raw_top1_cnt = int(raw.get("rawTop1", 0))
+    cpls: List[float] = [float(x) for x in (raw.get("cpls") or [])]
+    comp_hits: List[Dict[str, Any]] = list(raw.get("computerOnlyHits") or [])
+    comp_tested = int(raw.get("computerOnlyTested", 0))
+    time_pairs: List[List[float]] = list(raw.get("timeComplexityPairs") or [])
+    move_times: List[float] = [float(x) for x in (raw.get("moveTimes") or [])]
+    fast_complex = int(raw.get("fastComplexCount", 0))
+    scramble_n = int(raw.get("scrambleMoves", 0))
+    scramble_top1 = int(raw.get("scrambleTop1", 0))
+    scramble_cpl_sum = float(raw.get("scrambleCplSum", 0.0))
+    toggle_info = raw.get("toggle") or None
+
+    w_top1_pct = round((w_top1 / total_w) * 100.0, 1) if total_w > 0 else 0.0
+    w_top2_pct = round((w_top2 / total_w) * 100.0, 1) if total_w > 0 else 0.0
+    raw_top1_pct = round((raw_top1_cnt / n) * 100.0, 1) if n > 0 else 0.0
+
+    acpl = round(sum(cpls) / len(cpls), 1) if cpls else 0.0
+    sorted_cpls = sorted(cpls)
+    median_cpl = round(sorted_cpls[len(sorted_cpls) // 2], 1) if sorted_cpls else 0.0
+    tight_pct = round((sum(1 for c in cpls if c <= 10.0) / len(cpls)) * 100.0, 1) if cpls else 0.0
+
+    exp_acpl, exp_top1 = expected_human_baselines(elo, speed)
+    # Elo-calibrated Z-score (positive = suspiciously stronger than expected for rating/speed)
+    acpl_sigma = max(14.0, exp_acpl * 0.34)
+    top1_sigma = 11.5
+    z_acpl = (exp_acpl - acpl) / acpl_sigma if n >= 8 else 0.0
+    z_top1 = (w_top1_pct - exp_top1) / top1_sigma if n >= 8 else 0.0
+    elo_z = round(max(-2.5, min(5.5, (z_acpl * 0.55 + z_top1 * 0.45))), 2)
+
+    has_clocks = len(move_times) >= 6
+    rho = None
+    if len(time_pairs) >= 6:
+        rho = spearman_corr([p[0] for p in time_pairs], [p[1] for p in time_pairs])
+
+    time_cv = None
+    mean_t = 0.0
+    if len(move_times) >= 6:
+        mean_t = sum(move_times) / len(move_times)
+        if mean_t > 0.05:
+            var = sum((t - mean_t) ** 2 for t in move_times) / len(move_times)
+            time_cv = round(math.sqrt(var) / mean_t, 2)
+
+    scramble_top1_pct = round((scramble_top1 / scramble_n) * 100.0, 1) if scramble_n > 0 else 0.0
+    scramble_acpl = round(scramble_cpl_sum / scramble_n, 1) if scramble_n > 0 else 0.0
+
+    # ---- Individual Signal Contributions (0..100 scale, independent firing flags) ----
+    signals: List[Dict[str, Any]] = []
+    fired_independent = 0
+    score = 0.0
+
+    # Signal 1: Complexity-Weighted Engine Match (WEC)
+    s1 = 0.0
+    if n >= 8:
+        if w_top1_pct >= 82:
+            s1 = 30.0
+        elif w_top1_pct >= 74:
+            s1 = 22.0
+        elif w_top1_pct >= 66:
+            s1 = 14.0
+        elif w_top1_pct >= 58:
+            s1 = 6.0
+        if speed in ("HyperBullet", "Bullet") and w_top1_pct >= 64:
+            s1 += 6.0
+        if w_top2_pct >= 92 and n >= 12:
+            s1 += 4.0
+    if s1 >= 14.0:
+        fired_independent += 1
+    score += s1
+    signals.append({
+        "id": "wec",
+        "label": "Weighted Engine Match",
+        "value": f"{w_top1_pct}% Top-1 ({w_top2_pct}% Top-2)",
+        "level": "high" if s1 >= 22 else ("warn" if s1 >= 12 else "ok"),
+    })
+
+    # Signal 2: Elo-Calibrated Z-Score & ACPL Compression
+    s2 = 0.0
+    if n >= 8:
+        if elo_z >= 3.2:
+            s2 += 20.0
+        elif elo_z >= 2.3:
+            s2 += 13.0
+        elif elo_z >= 1.6:
+            s2 += 7.0
+        if tight_pct >= 84 and acpl <= 15:
+            s2 += 10.0
+        elif tight_pct >= 75 and acpl <= 22:
+            s2 += 5.0
+    if s2 >= 12.0:
+        fired_independent += 1
+    score += s2
+    signals.append({
+        "id": "elo_cpl",
+        "label": "ACPL & Elo Anomaly",
+        "value": f"{acpl} ACPL • {tight_pct}% <=10cp • Z={elo_z:+.2f}" + (f" (vs {elo})" if has_elo else ""),
+        "level": "high" if s2 >= 18 else ("warn" if s2 >= 10 else "ok"),
+    })
+
+    # Signal 3: Depth-Ladder Computer-Only Moves
+    s3 = 0.0
+    hit_cnt = len(comp_hits)
+    if hit_cnt >= 3:
+        s3 = 22.0
+    elif hit_cnt == 2:
+        s3 = 14.0
+    elif hit_cnt == 1 and speed in ("HyperBullet", "Bullet"):
+        s3 = 7.0
+    if s3 >= 14.0:
+        fired_independent += 1
+    score += s3
+    hit_str = ", ".join(h["label"] for h in comp_hits[:5]) if comp_hits else "None"
+    signals.append({
+        "id": "depth_ladder",
+        "label": "Deep Computer-Only Moves",
+        "value": f"{hit_cnt} hit{'s' if hit_cnt != 1 else ''}" + (f" ({hit_str})" if comp_hits else ""),
+        "level": "high" if hit_cnt >= 3 else ("warn" if hit_cnt >= 2 else "ok"),
+    })
+
+    # Signal 4: Clock-Complexity Correlation (Catches both fixed & random-delay auto-movers!)
+    s4 = 0.0
+    if has_clocks and rho is not None:
+        if rho <= 0.04 and w_top1_pct >= 58:
+            s4 = 18.0
+        elif rho <= 0.14 and w_top1_pct >= 62:
+            s4 = 10.0
+        if s4 >= 10.0:
+            fired_independent += 1
+        signals.append({
+            "id": "time_corr",
+            "label": "Time vs Complexity",
+            "value": f"ρ = {rho:+.2f} " + ("(Flat / Bot-like)" if rho <= 0.08 else "(Human-like)"),
+            "level": "high" if s4 >= 16 else ("warn" if s4 >= 10 else "ok"),
+        })
+    else:
+        signals.append({
+            "id": "time_corr",
+            "label": "Time vs Complexity",
+            "value": "No [%clk] data in PGN",
+            "level": "na",
+        })
+    score += s4
+
+    # Signal 5: Robotic Cadence & Superhuman Fast-Complex Moves
+    s5 = 0.0
+    if has_clocks and time_cv is not None:
+        if time_cv <= 0.24 and w_top1_pct >= 56:
+            s5 += 15.0
+        elif time_cv <= 0.34 and w_top1_pct >= 62:
+            s5 += 8.0
+        if fast_complex >= 4:
+            s5 += 14.0
+        elif fast_complex >= 2:
+            s5 += 7.0
+        if s5 >= 12.0:
+            fired_independent += 1
+        signals.append({
+            "id": "cadence",
+            "label": "Move Cadence & Reflex",
+            "value": f"CV={time_cv:.2f} • avg {mean_t:.2f}s • {fast_complex} instant-hard",
+            "level": "high" if s5 >= 15 else ("warn" if s5 >= 8 else "ok"),
+        })
+    else:
+        signals.append({
+            "id": "cadence",
+            "label": "Move Cadence & Reflex",
+            "value": "No [%clk] data in PGN",
+            "level": "na",
+        })
+    score += s5
+
+    # Signal 6: Bullet / HyperBullet Time-Scramble Invincibility
+    s6 = 0.0
+    if has_clocks and scramble_n >= 4:
+        if scramble_top1_pct >= 82 and scramble_acpl <= 18:
+            s6 = 18.0
+        elif scramble_top1_pct >= 72 and scramble_acpl <= 26:
+            s6 = 10.0
+        if s6 >= 10.0:
+            fired_independent += 1
+        signals.append({
+            "id": "scramble",
+            "label": "Time-Scramble Resilience",
+            "value": f"{scramble_n} moves • {scramble_top1_pct}% Top-1 • {scramble_acpl} ACPL",
+            "level": "high" if s6 >= 16 else ("warn" if s6 >= 10 else "ok"),
+        })
+    elif has_clocks:
+        signals.append({
+            "id": "scramble",
+            "label": "Time-Scramble Resilience",
+            "value": "No heavy time trouble",
+            "level": "ok",
+        })
+    score += s6
+
+    # Signal 7: Sliding-Window Mid-Game Toggle Detector
+    s7 = 0.0
+    if toggle_info and toggle_info.get("jump", 0) >= 32 and toggle_info.get("winTop1", 0) >= 84:
+        s7 = 16.0 if toggle_info.get("winAcpl", 99) <= 15 else 10.0
+        fired_independent += 1
+        signals.append({
+            "id": "toggle",
+            "label": "Mid-Game Engine Toggle",
+            "value": f"Moves {toggle_info['startMove']}-{toggle_info['endMove']} ({toggle_info['winTop1']}% Top-1, +{toggle_info['jump']}%)",
+            "level": "high" if s7 >= 15 else "warn",
+        })
+    score += s7
+
+    # ---- False-Positive Shield ----
+    insufficient = n < 10
+    if insufficient:
+        score = min(score, 34.0)
+    else:
+        # Never allow High Engine Probability (>=75%) on a single signal alone!
+        if fired_independent <= 1:
+            score = min(score, 52.0)
+        elif fired_independent == 2 and not has_clocks:
+            score = min(score, 74.0)
+
+    final_score = int(max(0, min(99, round(score))))
+
+    if insufficient:
+        verdict = "Insufficient Data"
+        tier = "insufficient"
+    elif final_score >= 76:
+        verdict = "High Engine Probability"
+        tier = "high"
+    elif final_score >= 54:
+        verdict = "Suspicious Patterns Detected"
+        tier = "suspicious"
+    elif final_score >= 30:
+        verdict = "Sharp / Inconclusive"
+        tier = "sharp"
+    else:
+        verdict = "Likely Real Player"
+        tier = "clean"
+
+    if insufficient:
+        confidence = "Low"
+    elif has_clocks and n >= 18:
+        confidence = "High"
+    elif n >= 14 or (has_clocks and n >= 11):
+        confidence = "Medium"
+    else:
+        confidence = "Low"
+
+    return {
+        "score": final_score,
+        "verdict": verdict,
+        "tier": tier,
+        "confidence": confidence,
+        "hasClocks": has_clocks,
+        "nonTrivial": n,
+        "weightedTop1Pct": w_top1_pct,
+        "weightedTop2Pct": w_top2_pct,
+        "rawTop1Pct": raw_top1_pct,
+        "acpl": acpl,
+        "medianCpl": median_cpl,
+        "tightPct": tight_pct,
+        "eloZ": elo_z,
+        "timeCorr": rho,
+        "timeCv": time_cv,
+        "fastComplex": fast_complex,
+        "computerOnlyHits": comp_hits[:6],
+        "toggle": toggle_info,
+        "signalsFired": fired_independent,
+        "signals": signals,
+        "raw": raw,
+    }
+
+
+@app.post("/fairplay-game")
+async def fairplay_analyze_single_pgn(req: FairplayGameRequest):
+    """Deep Forensic Cheat Detection for a single external PGN (streamed SSE).
+    Frontend calls this sequentially for 1..10 PGNs so Render Free Tier RAM stays flat (<150MB)
+    and live Bot / Game Review traffic is never blocked."""
+    raw_pgn = (req.pgn or "").strip()
+    if not raw_pgn:
+        raise HTTPException(status_code=400, detail="Empty PGN")
+
+    try:
+        pgn_game = chess.pgn.read_game(io.StringIO(raw_pgn))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid PGN syntax: {exc}")
+
+    if pgn_game is None:
+        raise HTTPException(status_code=400, detail="Could not parse PGN")
+
+    headers = pgn_game.headers
+    white_name = str(headers.get("White") or "White").strip()[:40]
+    black_name = str(headers.get("Black") or "Black").strip()[:40]
+    white_elo, has_w_elo = parse_int_elo(headers.get("WhiteElo"))
+    black_elo, has_b_elo = parse_int_elo(headers.get("BlackElo"))
+    tc_raw = str(headers.get("TimeControl") or "").strip()
+    base_sec, inc_sec, speed = parse_pgn_time_control(tc_raw)
+    result_tag = str(headers.get("Result") or "*").strip()
+    custom_fen = str(headers.get("FEN") or "").strip()
+
+    board_walk = pgn_game.board()
+    start_fen = board_walk.fen()
+    boards: List[chess.Board] = [board_walk.copy(stack=False)]
+    parsed_moves: List[chess.Move] = []
+    san_moves: List[str] = []
+    clk_after: List[Optional[float]] = []
+
+    node = pgn_game
+    while node.variations and len(parsed_moves) < 260:
+        nxt = node.variation(0)
+        mv = nxt.move
+        if mv not in board_walk.legal_moves:
+            break
+        san = board_walk.san(mv)
+        board_walk.push(mv)
+        parsed_moves.append(mv)
+        san_moves.append(san)
+        boards.append(board_walk.copy(stack=False))
+        clk_after.append(extract_clk_seconds(nxt.comment or ""))
+        node = nxt
+
+    if len(parsed_moves) < 6:
+        raise HTTPException(status_code=400, detail="PGN has too few moves (minimum 6 plies)")
+
+    # Compute exact per-ply thinking times & remaining clock BEFORE each move
+    has_any_clk = sum(1 for c in clk_after if c is not None) >= 6
+    if has_any_clk and base_sec <= 0:
+        first_valid = next((c for c in clk_after if c is not None), 0.0)
+        if first_valid > 0:
+            base_sec = int(round(first_valid))
+            _, _, speed = parse_pgn_time_control(f"{base_sec}+{inc_sec}")
+
+    move_deltas: List[Optional[float]] = [None] * len(parsed_moves)
+    rem_before: List[Optional[float]] = [None] * len(parsed_moves)
+    prev_clk = {"w": float(base_sec) if base_sec > 0 else None, "b": float(base_sec) if base_sec > 0 else None}
+
+    for idx, c_after in enumerate(clk_after):
+        side = "w" if boards[idx].turn == chess.WHITE else "b"
+        before_c = prev_clk[side]
+        rem_before[idx] = before_c
+        if c_after is not None:
+            if before_c is not None:
+                # Lichess/Chess.com: ply 0 & 1 often don't add increment or don't start clock
+                eff_inc = inc_sec if idx >= 2 else 0
+                delta = max(0.0, round(before_c - c_after + eff_inc, 2))
+                # Cap impossible negative/pause outliers only if > base_sec + 60
+                if delta <= max(180.0, base_sec + 60.0):
+                    move_deltas[idx] = delta
+            prev_clk[side] = c_after
+
+    uci_all = [m.uci() for m in parsed_moves]
+    opening_name, opening_plies = (
+        detect_opening(uci_all) if start_fen == chess.STARTING_FEN else ("", 0)
+    )
+
+    # Adaptive speed/depth so 1..10 PGNs stay safe & fast on Render Free Tier
+    if req.totalGames <= 2:
+        p1_depth, p1_time, p2_depth, p2_max = 11, 0.26, 15, 6
+    elif req.totalGames <= 5:
+        p1_depth, p1_time, p2_depth, p2_max = 10, 0.20, 14, 4
+    else:
+        p1_depth, p1_time, p2_depth, p2_max = 10, 0.15, 14, 3
+
+    async def event_stream():
+        STATS["fairplayScans"] += 1
+        try:
+            yield f"event: parsed
+data: {json.dumps({'gameIndex': req.gameIndex, 'white': white_name, 'black': black_name, 'whiteElo': white_elo, 'blackElo': black_elo, 'speed': speed, 'tc': tc_raw or (f'{base_sec}+{inc_sec}' if base_sec else '-'), 'plies': len(parsed_moves), 'hasClocks': has_any_clk, 'opening': opening_name})}
+
+"
+
+            async with fairplay_job_sem:
+                total_plies = len(parsed_moves)
+                ply_records: Dict[str, List[Dict[str, Any]]] = {"w": [], "b": []}
+                ladder_candidates: List[Dict[str, Any]] = []
+                last_white_cp = 20
+
+                # ---------------- PASS 1: Filtered MultiPV=4 Sweep ----------------
+                for idx in range(total_plies):
+                    bd = boards[idx]
+                    mv = parsed_moves[idx]
+                    san = san_moves[idx]
+                    side = "w" if bd.turn == chess.WHITE else "b"
+                    legal_cnt = bd.legal_moves.count()
+
+                    # Skip opening book, 1-legal-move forced positions, or utterly decided (>550cp) positions
+                    in_book = idx < opening_plies
+                    forced_single = legal_cnt <= 1
+                    decided_garbage = abs(last_white_cp) >= 580 and idx >= 12
+
+                    if not in_book and not forced_single and not decided_garbage:
+                        ev = await eval_fairplay_multipv(
+                            bd,
+                            depth=p1_depth,
+                            multi_pv=4,
+                            time_cap=p1_time,
+                        )
+                        last_white_cp = ev.get("whiteCp", last_white_cp)
+                        pvs = ev.get("moves") or []
+                        if pvs:
+                            best_cp = pvs[0]["cp"]
+                            second_cp = pvs[1]["cp"] if len(pvs) > 1 else best_cp - 400
+                            fourth_cp = pvs[-1]["cp"]
+                            gap12 = max(0, best_cp - second_cp)
+                            spread = max(0, best_cp - fourth_cp)
+
+                            # Determine played move rank & CPL
+                            played_uci = mv.uci()
+                            rank = -1
+                            played_cp = None
+                            for r_i, item in enumerate(pvs):
+                                if item["uci"] == played_uci:
+                                    rank = r_i + 1
+                                    played_cp = item["cp"]
+                                    break
+
+                            if played_cp is None:
+                                # Quick 1-PV eval on post-move board to measure exact CPL accurately
+                                bd_after = boards[idx + 1]
+                                ev_after = await eval_with_stockfish(
+                                    bd_after,
+                                    depth=max(8, p1_depth - 2),
+                                    multi_pv=1,
+                                    time_cap=min(0.10, p1_time * 0.6),
+                                    use_cache=True,
+                                    priority=3,
+                                )
+                                w_after = ev_after.get("whiteCp", 0)
+                                played_cp = w_after if side == "w" else -w_after
+
+                            cpl = max(0.0, min(600.0, float(best_cp - played_cp)))
+
+                            # Check if move is an obvious recapture on same square
+                            prev_mv = parsed_moves[idx - 1] if idx > 0 else None
+                            is_recapture = bool(
+                                prev_mv is not None
+                                and bd.is_capture(mv)
+                                and mv.to_square == prev_mv.to_square
+                            )
+                            is_obvious_only = gap12 >= 260 and (is_recapture or bd.is_check())
+
+                            # Complexity score [0.15 .. 1.0]
+                            branch_f = min(1.0, legal_cnt / 34.0)
+                            sharp_f = 1.0 if 35 <= gap12 <= 180 else (0.55 if gap12 < 35 else 0.35)
+                            spread_f = min(1.0, spread / 220.0)
+                            quiet_f = 0.20 if (not bd.is_capture(mv) and not bd.gives_check(mv)) else 0.0
+                            complexity = max(0.15, min(1.0, 0.32 * branch_f + 0.33 * sharp_f + 0.25 * spread_f + quiet_f))
+                            if is_obvious_only:
+                                complexity = 0.15
+
+                            weight = 0.25 + 2.6 * complexity
+                            if abs(best_cp) >= 360:
+                                weight *= 0.30
+
+                            rec = {
+                                "ply": idx + 1,
+                                "moveNum": (idx // 2) + 1,
+                                "side": side,
+                                "san": san,
+                                "uci": played_uci,
+                                "rank": rank,
+                                "isTop1": rank == 1,
+                                "isTop2": rank in (1, 2),
+                                "cpl": round(cpl, 1),
+                                "complexity": round(complexity, 3),
+                                "weight": round(weight, 3),
+                                "gap12": gap12,
+                                "deltaSec": move_deltas[idx],
+                                "remSec": rem_before[idx],
+                                "isRecapture": is_recapture,
+                                "isQuiet": (not bd.is_capture(mv)) and (not bd.gives_check(mv)),
+                            }
+                            ply_records[side].append(rec)
+
+                            # Candidate for Pass 2 Depth-Ladder (Top-1 match on complex, non-recapture move)
+                            if rank == 1 and not is_obvious_only and not is_recapture and complexity >= 0.48 and abs(best_cp) < 420:
+                                priority_score = complexity * (1.35 if rec["isQuiet"] else 1.0) + min(1.0, gap12 / 140.0) * 0.4
+                                ladder_candidates.append({
+                                    "idx": idx,
+                                    "side": side,
+                                    "san": san,
+                                    "uci": played_uci,
+                                    "moveNum": rec["moveNum"],
+                                    "pScore": priority_score,
+                                    "isQuiet": rec["isQuiet"],
+                                })
+
+                    pct = round(((idx + 1) / total_plies) * 84)
+                    yield f"event: progress
+data: {json.dumps({'gameIndex': req.gameIndex, 'ply': idx + 1, 'total': total_plies, 'pct': pct, 'san': san})}
+
+"
+                    await asyncio.sleep(0.015)
+
+                # ---------------- PASS 2: Depth-Ladder Computer-Only Verification (d6 vs d14/15) ----------------
+                ladder_candidates.sort(key=lambda x: x["pScore"], reverse=True)
+                selected_ladder = ladder_candidates[:p2_max]
+                comp_hits_by_side: Dict[str, List[Dict[str, Any]]] = {"w": [], "b": []}
+                comp_tested_by_side = {"w": 0, "b": 0}
+
+                for l_i, cand in enumerate(selected_ladder):
+                    bd = boards[cand["idx"]]
+                    sd = cand["side"]
+                    comp_tested_by_side[sd] += 1
+                    shallow = await eval_fairplay_multipv(bd, depth=6, multi_pv=2, time_cap=0.05)
+                    deep = await eval_fairplay_multipv(bd, depth=p2_depth, multi_pv=2, time_cap=0.45)
+
+                    sh_pvs = shallow.get("moves") or []
+                    dp_pvs = deep.get("moves") or []
+                    if sh_pvs and dp_pvs:
+                        sh_best = sh_pvs[0]["uci"]
+                        dp_best = dp_pvs[0]["uci"]
+                        dp_gap = (dp_pvs[0]["cp"] - dp_pvs[1]["cp"]) if len(dp_pvs) > 1 else 200
+                        # Computer-only signature: shallow depth=6 misses it, deep depth=14/15 makes it clearly #1!
+                        if dp_best == cand["uci"] and sh_best != cand["uci"] and dp_gap >= 35:
+                            dot = "." if sd == "w" else "..."
+                            comp_hits_by_side[sd].append({
+                                "ply": cand["idx"] + 1,
+                                "label": f"{cand['moveNum']}{dot}{cand['san']}",
+                                "gap": int(dp_gap),
+                                "quiet": bool(cand["isQuiet"]),
+                            })
+
+                    pct = 84 + round(((l_i + 1) / max(1, len(selected_ladder))) * 14)
+                    yield f"event: progress
+data: {json.dumps({'gameIndex': req.gameIndex, 'ply': cand['idx'] + 1, 'total': total_plies, 'pct': min(98, pct), 'san': f'{cand["san"]} (Depth check)'})}
+
+"
+                    await asyncio.sleep(0.015)
+
+                # ---------------- Assemble Raw Accumulators & Per-Side Forensic Verdicts ----------------
+                scramble_thresh = 7.0 if speed == "HyperBullet" else (15.0 if speed == "Bullet" else (25.0 if speed == "Blitz" else 30.0))
+                fast_hard_thresh = 0.48 if speed == "HyperBullet" else (0.85 if speed == "Bullet" else 1.40)
+
+                sides_out: Dict[str, Any] = {}
+                for sd in ("w", "b"):
+                    recs = ply_records[sd]
+                    n_nt = len(recs)
+                    total_w = sum(r["weight"] for r in recs)
+                    w_top1 = sum(r["weight"] for r in recs if r["isTop1"])
+                    w_top2 = sum(r["weight"] for r in recs if r["isTop2"])
+                    raw_top1 = sum(1 for r in recs if r["isTop1"])
+                    cpls = [r["cpl"] for r in recs]
+
+                    time_pairs = []
+                    move_times = []
+                    fast_complex = 0
+                    scramble_n = 0
+                    scramble_top1 = 0
+                    scramble_cpl_sum = 0.0
+
+                    for r in recs:
+                        dt = r["deltaSec"]
+                        rem = r["remSec"]
+                        if dt is not None:
+                            move_times.append(dt)
+                            time_pairs.append([r["complexity"], dt])
+                            if r["complexity"] >= 0.58 and not r["isRecapture"] and dt <= fast_hard_thresh and r["cpl"] <= 10.0:
+                                fast_complex += 1
+                            if rem is not None and rem <= scramble_thresh and dt <= 1.2:
+                                scramble_n += 1
+                                if r["isTop1"]:
+                                    scramble_top1 += 1
+                                scramble_cpl_sum += r["cpl"]
+
+                    # Sliding 8-move toggle detector
+                    toggle_info = None
+                    if n_nt >= 14:
+                        win_size = 8
+                        best_jump = 0.0
+                        for start_i in range(4, n_nt - win_size + 1):
+                            prev_slice = recs[:start_i]
+                            win_slice = recs[start_i:start_i + win_size]
+                            prev_t1 = (sum(1 for x in prev_slice if x["isTop1"]) / len(prev_slice)) * 100.0
+                            win_t1 = (sum(1 for x in win_slice if x["isTop1"]) / len(win_slice)) * 100.0
+                            win_acpl = sum(x["cpl"] for x in win_slice) / len(win_slice)
+                            jump = win_t1 - prev_t1
+                            if jump > best_jump and win_t1 >= 84.0 and win_acpl <= 20.0:
+                                best_jump = jump
+                                toggle_info = {
+                                    "startMove": win_slice[0]["moveNum"],
+                                    "endMove": win_slice[-1]["moveNum"],
+                                    "winTop1": round(win_t1, 1),
+                                    "winAcpl": round(win_acpl, 1),
+                                    "jump": round(jump, 1),
+                                }
+
+                    raw_acc = {
+                        "nonTrivial": n_nt,
+                        "totalWeight": round(total_w, 3),
+                        "weightedTop1": round(w_top1, 3),
+                        "weightedTop2": round(w_top2, 3),
+                        "rawTop1": raw_top1,
+                        "cpls": cpls,
+                        "computerOnlyHits": comp_hits_by_side[sd],
+                        "computerOnlyTested": comp_tested_by_side[sd],
+                        "timeComplexityPairs": time_pairs,
+                        "moveTimes": move_times,
+                        "fastComplexCount": fast_complex,
+                        "scrambleMoves": scramble_n,
+                        "scrambleTop1": scramble_top1,
+                        "scrambleCplSum": round(scramble_cpl_sum, 1),
+                        "toggle": toggle_info,
+                    }
+                    sd_elo = white_elo if sd == "w" else black_elo
+                    sd_has_elo = has_w_elo if sd == "w" else has_b_elo
+                    sides_out[sd] = score_fairplay_side(raw_acc, speed, sd_elo, sd_has_elo)
+
+                game_report = {
+                    "gameIndex": req.gameIndex,
+                    "white": white_name,
+                    "black": black_name,
+                    "whiteElo": white_elo,
+                    "blackElo": black_elo,
+                    "hasWhiteElo": has_w_elo,
+                    "hasBlackElo": has_b_elo,
+                    "result": result_tag,
+                    "speed": speed,
+                    "tc": tc_raw or (f"{base_sec}+{inc_sec}" if base_sec else "-"),
+                    "baseSec": base_sec,
+                    "incSec": inc_sec,
+                    "opening": opening_name,
+                    "totalPlies": total_plies,
+                    "hasClocks": has_any_clk,
+                    "sides": sides_out,
+                }
+                yield f"event: done
+data: {json.dumps({'result': game_report})}
+
+"
+        except Exception as exc:
+            yield f"event: error
+data: {json.dumps({'error': str(exc)})}
+
+"
 
     return StreamingResponse(
         event_stream(),
