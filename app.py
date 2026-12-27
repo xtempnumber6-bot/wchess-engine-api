@@ -1821,22 +1821,32 @@ def _compress_avatar_sync(raw_bytes: bytes) -> Optional[bytes]:
         return None
 
 
-async def fetch_compressed_avatar(raw_url: str) -> Optional[bytes]:
+async def fetch_compressed_avatar(raw_url: str, force: bool = False) -> Optional[bytes]:
     clean_url = str(raw_url or "").strip()
     if not clean_url or len(clean_url) > 512 or not _is_allowed_avatar_url(clean_url):
         return None
 
-    cached = avatar_cache.get(clean_url)
-    if cached is not None:
-        avatar_cache.move_to_end(clean_url)
-        STATS["avatarCacheHits"] += 1
-        return cached if cached else None
+    if force:
+        avatar_cache.pop(clean_url, None)
+    else:
+        cached = avatar_cache.get(clean_url)
+        if cached is not None:
+            avatar_cache.move_to_end(clean_url)
+            STATS["avatarCacheHits"] += 1
+            return cached if cached else None
 
     if http_client is None:
         return None
 
     try:
-        resp = await http_client.get(clean_url, follow_redirects=True, timeout=4.0)
+        req_headers = {"Cache-Control": "no-cache", "Pragma": "no-cache"} if force else None
+        fetch_url = clean_url
+        if force:
+            sep = "&" if "?" in clean_url else "?"
+            fetch_url = f"{clean_url}{sep}_r={int(time.time() * 1000)}"
+        resp = await http_client.get(fetch_url, headers=req_headers, follow_redirects=True, timeout=4.5)
+        if force and (resp.status_code != 200 or not resp.content):
+            resp = await http_client.get(clean_url, headers=req_headers, follow_redirects=True, timeout=4.5)
         if resp.status_code != 200 or not resp.content or len(resp.content) > 1_500_000:
             avatar_cache[clean_url] = b""
             return None
@@ -1857,12 +1867,24 @@ async def fetch_compressed_avatar(raw_url: str) -> Optional[bytes]:
 
 
 @app.get("/avatar")
-async def avatar_json(url: str = Query(..., min_length=10, max_length=512)):
-    jpeg_bytes = await fetch_compressed_avatar(url)
+async def avatar_json(
+    url: str = Query(..., min_length=10, max_length=512),
+    force: int = Query(0, ge=0, le=1),
+):
+    jpeg_bytes = await fetch_compressed_avatar(url, force=bool(force))
     if not jpeg_bytes:
-        return {"ok": False, "blank": True, "dataUrl": ""}
-    b64 = base64.b64encode(jpeg_bytes).decode("ascii")
-    return {"ok": True, "dataUrl": f"data:image/jpeg;base64,{b64}", "bytes": len(jpeg_bytes)}
+        payload = {"ok": False, "blank": True, "dataUrl": ""}
+    else:
+        b64 = base64.b64encode(jpeg_bytes).decode("ascii")
+        payload = {"ok": True, "dataUrl": f"data:image/jpeg;base64,{b64}", "bytes": len(jpeg_bytes)}
+    return Response(
+        content=json.dumps(payload),
+        media_type="application/json",
+        headers={
+            "Cache-Control": "no-store" if force else "public, max-age=3600",
+            "Access-Control-Allow-Origin": "*",
+        },
+    )
 
 
 @app.get("/avatar-img")
