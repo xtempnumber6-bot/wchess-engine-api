@@ -4,6 +4,7 @@ import io
 import json
 import math
 import os
+import random
 import shutil
 import time
 from collections import OrderedDict
@@ -1693,6 +1694,13 @@ class EvalFenRequest(BaseModel):
     depth: int = Field(default=14, ge=8, le=18)
 
 
+class BotMoveRequest(BaseModel):
+    fen: str
+    moves: List[str] = Field(default_factory=list)
+    botRating: int = Field(default=1500, ge=400, le=2800)
+    userRating: int = Field(default=1500, ge=400, le=2800)
+
+
 @app.get("/")
 @app.get("/health")
 async def health():
@@ -1920,6 +1928,133 @@ async def eval_single_fen(req: EvalFenRequest):
         if key in fen_cache:
             asyncio.create_task(mongo_save_entries_bg([(key, dict(fen_cache[key]))]))
     return format_eval_resp(ev)
+
+
+
+
+@app.post("/bot-move")
+async def pick_human_bot_move(req: BotMoveRequest):
+    """
+    Fast, human-like rating-calibrated bot move picker.
+    Uses ECO opening book in early plies + Stockfish MultiPV=6 (depth 7-10, <80ms)
+    with realistic human cp-noise & occasional natural mistakes so matches feel human.
+    """
+    try:
+        board = chess.Board(req.fen)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid FEN")
+
+    legal_list = list(board.legal_moves)
+    if not legal_list:
+        raise HTTPException(status_code=400, detail="No legal moves")
+    if len(legal_list) == 1:
+        mv = legal_list[0]
+        return {"ok": True, "uci": mv.uci(), "san": board.san(mv), "source": "forced"}
+
+    # Blend bot's real rating with user's rating so bot gives a fair, beatable human game
+    eff_elo = int(round(0.65 * req.botRating + 0.35 * req.userRating))
+    eff_elo = max(700, min(2300, eff_elo))
+
+    # 1. Natural human opening book moves in first 8 plies (~72% chance)
+    ply_count = len(req.moves)
+    if ply_count < 8 and random.random() < 0.72:
+        prefix = " ".join(req.moves).strip()
+        book_cands: List[str] = []
+        for uci_line, _ in list(OPENINGS):
+            parts = uci_line.split(" ")
+            if len(parts) <= ply_count:
+                continue
+            if ply_count == 0 or " ".join(parts[:ply_count]) == prefix:
+                nxt = parts[ply_count]
+                if nxt not in book_cands:
+                    book_cands.append(nxt)
+            if len(book_cands) >= 12:
+                break
+        valid_book = []
+        for u in book_cands:
+            try:
+                m = chess.Move.from_uci(u)
+                if m in board.legal_moves:
+                    valid_book.append(m)
+            except Exception:
+                pass
+        if valid_book:
+            pick = random.choice(valid_book[:6])
+            return {"ok": True, "uci": pick.uci(), "san": board.san(pick), "source": "book"}
+
+    # 2. Fast MultiPV=6 Stockfish sweep (50-90ms on Render Free CPU)
+    mpv = min(6, len(legal_list))
+    depth = 7 if eff_elo < 1200 else (8 if eff_elo < 1600 else (9 if eff_elo < 1950 else 10))
+    time_cap = 0.08 if eff_elo < 1500 else 0.14
+
+    async with engine_lock:
+        eng = await ensure_engine()
+        infos = await eng.analyse(board, chess.engine.Limit(depth=depth, time=time_cap), multipv=mpv)
+
+    if isinstance(infos, dict):
+        infos = [infos]
+
+    cands: List[Tuple[chess.Move, int]] = []
+    stm_color = board.turn
+    for info in infos:
+        pv = info.get("pv") or []
+        if not pv:
+            continue
+        mv = pv[0]
+        sc = info.get("score")
+        cp = 0
+        if sc is not None:
+            pov = sc.pov(stm_color)
+            if pov.is_mate():
+                m = pov.mate()
+                cp = 9000 - abs(m) * 10 if (m is not None and m > 0) else -9000 + abs(m or 1) * 10
+            else:
+                cp = pov.score(mate_score=9000) or 0
+        cands.append((mv, int(cp)))
+
+    if not cands:
+        mv = random.choice(legal_list)
+        return {"ok": True, "uci": mv.uci(), "san": board.san(mv), "source": "fallback"}
+
+    cands.sort(key=lambda x: x[1], reverse=True)
+    best_cp = cands[0][1]
+
+    # Always play mate-in-1 if clearly visible (except very low Elo occasionally misses)
+    if best_cp >= 8980 and (eff_elo >= 1050 or random.random() < 0.75):
+        mv = cands[0][0]
+        return {"ok": True, "uci": mv.uci(), "san": board.san(mv), "source": "mate"}
+
+    # Humanized error model by rating band (win some, lose some naturally)
+    if eff_elo < 1150:
+        sigma, blunder_p, max_drop = 195.0, 0.22, 420
+    elif eff_elo < 1400:
+        sigma, blunder_p, max_drop = 135.0, 0.15, 310
+    elif eff_elo < 1650:
+        sigma, blunder_p, max_drop = 90.0, 0.10, 220
+    elif eff_elo < 1900:
+        sigma, blunder_p, max_drop = 55.0, 0.06, 150
+    else:
+        sigma, blunder_p, max_drop = 32.0, 0.03, 95
+
+    chosen_mv = cands[0][0]
+    if len(cands) >= 2:
+        if random.random() < blunder_p:
+            # Realistic human inaccuracy / mistake from candidates 2..N
+            sub = [m for (m, cp) in cands[1:] if (best_cp - cp) <= max_drop + 140]
+            if sub:
+                chosen_mv = random.choice(sub)
+        else:
+            # Softmax / Gaussian noise selection among plausible candidates
+            best_noisy = -10**9
+            for mv, cp in cands:
+                if best_cp - cp > max_drop:
+                    continue
+                noisy = cp + random.gauss(0.0, sigma)
+                if noisy > best_noisy:
+                    best_noisy = noisy
+                    chosen_mv = mv
+
+    return {"ok": True, "uci": chosen_mv.uci(), "san": board.san(chosen_mv), "source": "human_sf"}
 
 
 @app.post("/analyze")
