@@ -260,7 +260,7 @@ STATS = {
 
 
 class PriorityEngineLock:
-    """Priority async lock so live Bot moves (0) & branch evals (1) & Game Review (2)
+    """Priority async lock so live Bot moves (0), branch evals (1), and Game Review (2)
     always preempt background PGN Cheat Detection (3) on Render Free 0.1 CPU."""
 
     def __init__(self) -> None:
@@ -2428,10 +2428,8 @@ def spearman_corr(xs: List[float], ys: List[float]) -> Optional[float]:
 def expected_human_baselines(elo: int, speed: str) -> Tuple[float, float]:
     """Expected human (ACPL, weighted Top-1%) calibrated by Elo & time control."""
     clamped = max(600, min(2800, elo))
-    # Base Rapid/Blitz curve
     exp_acpl = max(14.0, 128.0 - (clamped - 600) * 0.049)
     exp_top1 = min(69.0, 26.0 + (clamped - 600) * 0.0195)
-    # Bullet & HyperBullet naturally increase human ACPL and lower Top-1
     if speed == "HyperBullet":
         exp_acpl *= 1.48
         exp_top1 *= 0.80
@@ -2531,7 +2529,6 @@ def score_fairplay_side(raw: Dict[str, Any], speed: str, elo: int, has_elo: bool
     raw_top1_cnt = int(raw.get("rawTop1", 0))
     cpls: List[float] = [float(x) for x in (raw.get("cpls") or [])]
     comp_hits: List[Dict[str, Any]] = list(raw.get("computerOnlyHits") or [])
-    comp_tested = int(raw.get("computerOnlyTested", 0))
     time_pairs: List[List[float]] = list(raw.get("timeComplexityPairs") or [])
     move_times: List[float] = [float(x) for x in (raw.get("moveTimes") or [])]
     fast_complex = int(raw.get("fastComplexCount", 0))
@@ -2550,7 +2547,6 @@ def score_fairplay_side(raw: Dict[str, Any], speed: str, elo: int, has_elo: bool
     tight_pct = round((sum(1 for c in cpls if c <= 10.0) / len(cpls)) * 100.0, 1) if cpls else 0.0
 
     exp_acpl, exp_top1 = expected_human_baselines(elo, speed)
-    # Elo-calibrated Z-score (positive = suspiciously stronger than expected for rating/speed)
     acpl_sigma = max(14.0, exp_acpl * 0.34)
     top1_sigma = 11.5
     z_acpl = (exp_acpl - acpl) / acpl_sigma if n >= 8 else 0.0
@@ -2573,7 +2569,6 @@ def score_fairplay_side(raw: Dict[str, Any], speed: str, elo: int, has_elo: bool
     scramble_top1_pct = round((scramble_top1 / scramble_n) * 100.0, 1) if scramble_n > 0 else 0.0
     scramble_acpl = round(scramble_cpl_sum / scramble_n, 1) if scramble_n > 0 else 0.0
 
-    # ---- Individual Signal Contributions (0..100 scale, independent firing flags) ----
     signals: List[Dict[str, Any]] = []
     fired_independent = 0
     score = 0.0
@@ -2646,7 +2641,7 @@ def score_fairplay_side(raw: Dict[str, Any], speed: str, elo: int, has_elo: bool
         "level": "high" if hit_cnt >= 3 else ("warn" if hit_cnt >= 2 else "ok"),
     })
 
-    # Signal 4: Clock-Complexity Correlation (Catches both fixed & random-delay auto-movers!)
+    # Signal 4: Clock-Complexity Correlation (catches both fixed & random-delay bots)
     s4 = 0.0
     if has_clocks and rho is not None:
         if rho <= 0.04 and w_top1_pct >= 58:
@@ -2740,7 +2735,6 @@ def score_fairplay_side(raw: Dict[str, Any], speed: str, elo: int, has_elo: bool
     if insufficient:
         score = min(score, 34.0)
     else:
-        # Never allow High Engine Probability (>=75%) on a single signal alone!
         if fired_independent <= 1:
             score = min(score, 52.0)
         elif fired_independent == 2 and not has_clocks:
@@ -2823,7 +2817,6 @@ async def fairplay_analyze_single_pgn(req: FairplayGameRequest):
     tc_raw = str(headers.get("TimeControl") or "").strip()
     base_sec, inc_sec, speed = parse_pgn_time_control(tc_raw)
     result_tag = str(headers.get("Result") or "*").strip()
-    custom_fen = str(headers.get("FEN") or "").strip()
 
     board_walk = pgn_game.board()
     start_fen = board_walk.fen()
@@ -2849,7 +2842,6 @@ async def fairplay_analyze_single_pgn(req: FairplayGameRequest):
     if len(parsed_moves) < 6:
         raise HTTPException(status_code=400, detail="PGN has too few moves (minimum 6 plies)")
 
-    # Compute exact per-ply thinking times & remaining clock BEFORE each move
     has_any_clk = sum(1 for c in clk_after if c is not None) >= 6
     if has_any_clk and base_sec <= 0:
         first_valid = next((c for c in clk_after if c is not None), 0.0)
@@ -2867,10 +2859,8 @@ async def fairplay_analyze_single_pgn(req: FairplayGameRequest):
         rem_before[idx] = before_c
         if c_after is not None:
             if before_c is not None:
-                # Lichess/Chess.com: ply 0 & 1 often don't add increment or don't start clock
                 eff_inc = inc_sec if idx >= 2 else 0
                 delta = max(0.0, round(before_c - c_after + eff_inc, 2))
-                # Cap impossible negative/pause outliers only if > base_sec + 60
                 if delta <= max(180.0, base_sec + 60.0):
                     move_deltas[idx] = delta
             prev_clk[side] = c_after
@@ -2880,7 +2870,6 @@ async def fairplay_analyze_single_pgn(req: FairplayGameRequest):
         detect_opening(uci_all) if start_fen == chess.STARTING_FEN else ("", 0)
     )
 
-    # Adaptive speed/depth so 1..10 PGNs stay safe & fast on Render Free Tier
     if req.totalGames <= 2:
         p1_depth, p1_time, p2_depth, p2_max = 11, 0.26, 15, 6
     elif req.totalGames <= 5:
@@ -2891,10 +2880,19 @@ async def fairplay_analyze_single_pgn(req: FairplayGameRequest):
     async def event_stream():
         STATS["fairplayScans"] += 1
         try:
-            yield f"event: parsed
-data: {json.dumps({'gameIndex': req.gameIndex, 'white': white_name, 'black': black_name, 'whiteElo': white_elo, 'blackElo': black_elo, 'speed': speed, 'tc': tc_raw or (f'{base_sec}+{inc_sec}' if base_sec else '-'), 'plies': len(parsed_moves), 'hasClocks': has_any_clk, 'opening': opening_name})}
-
-"
+            parsed_ev = {
+                "gameIndex": req.gameIndex,
+                "white": white_name,
+                "black": black_name,
+                "whiteElo": white_elo,
+                "blackElo": black_elo,
+                "speed": speed,
+                "tc": tc_raw or (f"{base_sec}+{inc_sec}" if base_sec else "-"),
+                "plies": len(parsed_moves),
+                "hasClocks": has_any_clk,
+                "opening": opening_name,
+            }
+            yield f"event: parsed\ndata: {json.dumps(parsed_ev)}\n\n"
 
             async with fairplay_job_sem:
                 total_plies = len(parsed_moves)
@@ -2902,7 +2900,6 @@ data: {json.dumps({'gameIndex': req.gameIndex, 'white': white_name, 'black': bla
                 ladder_candidates: List[Dict[str, Any]] = []
                 last_white_cp = 20
 
-                # ---------------- PASS 1: Filtered MultiPV=4 Sweep ----------------
                 for idx in range(total_plies):
                     bd = boards[idx]
                     mv = parsed_moves[idx]
@@ -2910,7 +2907,6 @@ data: {json.dumps({'gameIndex': req.gameIndex, 'white': white_name, 'black': bla
                     side = "w" if bd.turn == chess.WHITE else "b"
                     legal_cnt = bd.legal_moves.count()
 
-                    # Skip opening book, 1-legal-move forced positions, or utterly decided (>550cp) positions
                     in_book = idx < opening_plies
                     forced_single = legal_cnt <= 1
                     decided_garbage = abs(last_white_cp) >= 580 and idx >= 12
@@ -2931,7 +2927,6 @@ data: {json.dumps({'gameIndex': req.gameIndex, 'white': white_name, 'black': bla
                             gap12 = max(0, best_cp - second_cp)
                             spread = max(0, best_cp - fourth_cp)
 
-                            # Determine played move rank & CPL
                             played_uci = mv.uci()
                             rank = -1
                             played_cp = None
@@ -2942,7 +2937,6 @@ data: {json.dumps({'gameIndex': req.gameIndex, 'white': white_name, 'black': bla
                                     break
 
                             if played_cp is None:
-                                # Quick 1-PV eval on post-move board to measure exact CPL accurately
                                 bd_after = boards[idx + 1]
                                 ev_after = await eval_with_stockfish(
                                     bd_after,
@@ -2957,7 +2951,6 @@ data: {json.dumps({'gameIndex': req.gameIndex, 'white': white_name, 'black': bla
 
                             cpl = max(0.0, min(600.0, float(best_cp - played_cp)))
 
-                            # Check if move is an obvious recapture on same square
                             prev_mv = parsed_moves[idx - 1] if idx > 0 else None
                             is_recapture = bool(
                                 prev_mv is not None
@@ -2966,7 +2959,6 @@ data: {json.dumps({'gameIndex': req.gameIndex, 'white': white_name, 'black': bla
                             )
                             is_obvious_only = gap12 >= 260 and (is_recapture or bd.is_check())
 
-                            # Complexity score [0.15 .. 1.0]
                             branch_f = min(1.0, legal_cnt / 34.0)
                             sharp_f = 1.0 if 35 <= gap12 <= 180 else (0.55 if gap12 < 35 else 0.35)
                             spread_f = min(1.0, spread / 220.0)
@@ -2999,7 +2991,6 @@ data: {json.dumps({'gameIndex': req.gameIndex, 'white': white_name, 'black': bla
                             }
                             ply_records[side].append(rec)
 
-                            # Candidate for Pass 2 Depth-Ladder (Top-1 match on complex, non-recapture move)
                             if rank == 1 and not is_obvious_only and not is_recapture and complexity >= 0.48 and abs(best_cp) < 420:
                                 priority_score = complexity * (1.35 if rec["isQuiet"] else 1.0) + min(1.0, gap12 / 140.0) * 0.4
                                 ladder_candidates.append({
@@ -3013,13 +3004,17 @@ data: {json.dumps({'gameIndex': req.gameIndex, 'white': white_name, 'black': bla
                                 })
 
                     pct = round(((idx + 1) / total_plies) * 84)
-                    yield f"event: progress
-data: {json.dumps({'gameIndex': req.gameIndex, 'ply': idx + 1, 'total': total_plies, 'pct': pct, 'san': san})}
-
-"
+                    prog_ev = {
+                        "gameIndex": req.gameIndex,
+                        "ply": idx + 1,
+                        "total": total_plies,
+                        "pct": pct,
+                        "san": san,
+                    }
+                    yield f"event: progress\ndata: {json.dumps(prog_ev)}\n\n"
                     await asyncio.sleep(0.015)
 
-                # ---------------- PASS 2: Depth-Ladder Computer-Only Verification (d6 vs d14/15) ----------------
+                # ---------------- PASS 2: Depth-Ladder Computer-Only Verification ----------------
                 ladder_candidates.sort(key=lambda x: x["pScore"], reverse=True)
                 selected_ladder = ladder_candidates[:p2_max]
                 comp_hits_by_side: Dict[str, List[Dict[str, Any]]] = {"w": [], "b": []}
@@ -3038,7 +3033,6 @@ data: {json.dumps({'gameIndex': req.gameIndex, 'ply': idx + 1, 'total': total_pl
                         sh_best = sh_pvs[0]["uci"]
                         dp_best = dp_pvs[0]["uci"]
                         dp_gap = (dp_pvs[0]["cp"] - dp_pvs[1]["cp"]) if len(dp_pvs) > 1 else 200
-                        # Computer-only signature: shallow depth=6 misses it, deep depth=14/15 makes it clearly #1!
                         if dp_best == cand["uci"] and sh_best != cand["uci"] and dp_gap >= 35:
                             dot = "." if sd == "w" else "..."
                             comp_hits_by_side[sd].append({
@@ -3049,13 +3043,16 @@ data: {json.dumps({'gameIndex': req.gameIndex, 'ply': idx + 1, 'total': total_pl
                             })
 
                     pct = 84 + round(((l_i + 1) / max(1, len(selected_ladder))) * 14)
-                    yield f"event: progress
-data: {json.dumps({'gameIndex': req.gameIndex, 'ply': cand['idx'] + 1, 'total': total_plies, 'pct': min(98, pct), 'san': f'{cand["san"]} (Depth check)'})}
-
-"
+                    prog2 = {
+                        "gameIndex": req.gameIndex,
+                        "ply": cand["idx"] + 1,
+                        "total": total_plies,
+                        "pct": min(98, pct),
+                        "san": f"{cand['san']} (Depth check)",
+                    }
+                    yield f"event: progress\ndata: {json.dumps(prog2)}\n\n"
                     await asyncio.sleep(0.015)
 
-                # ---------------- Assemble Raw Accumulators & Per-Side Forensic Verdicts ----------------
                 scramble_thresh = 7.0 if speed == "HyperBullet" else (15.0 if speed == "Bullet" else (25.0 if speed == "Blitz" else 30.0))
                 fast_hard_thresh = 0.48 if speed == "HyperBullet" else (0.85 if speed == "Bullet" else 1.40)
 
@@ -3090,7 +3087,6 @@ data: {json.dumps({'gameIndex': req.gameIndex, 'ply': cand['idx'] + 1, 'total': 
                                     scramble_top1 += 1
                                 scramble_cpl_sum += r["cpl"]
 
-                    # Sliding 8-move toggle detector
                     toggle_info = None
                     if n_nt >= 14:
                         win_size = 8
@@ -3151,15 +3147,9 @@ data: {json.dumps({'gameIndex': req.gameIndex, 'ply': cand['idx'] + 1, 'total': 
                     "hasClocks": has_any_clk,
                     "sides": sides_out,
                 }
-                yield f"event: done
-data: {json.dumps({'result': game_report})}
-
-"
+                yield f"event: done\ndata: {json.dumps({'result': game_report})}\n\n"
         except Exception as exc:
-            yield f"event: error
-data: {json.dumps({'error': str(exc)})}
-
-"
+            yield f"event: error\ndata: {json.dumps({'error': str(exc)})}\n\n"
 
     return StreamingResponse(
         event_stream(),
