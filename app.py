@@ -420,6 +420,181 @@ def _mongo_init_sync() -> bool:
         return False
 
 
+# Game history is durable. Never share the engine cache's expiry policy.
+import hmac
+import secrets
+from fastapi import Request
+
+_HISTORY_KEY = os.getenv("WCHESS_ARCHIVE_KEY", "").strip()
+_HISTORY_FINAL = {"checkmate", "stalemate", "draw", "resigned", "timeout", "cancelled",
+                  "three_check", "atomic_blast", "antichess_win", "fourplayer_over"}
+_history_slots = asyncio.Semaphore(2)
+_history_configured = False
+
+
+def _history_summary(row):
+    visible = ("id gameType whiteId blackId whiteName blackName whiteRating blackRating "
+               "whiteDelta blackDelta baseTimeSec incrementSec rated status winner turn "
+               "creatorId createdAt updatedAt version").split()
+    summary = {k: row.get(k) for k in visible}
+    ids = {row.get("whiteId"), row.get("blackId")}
+    summary["movesCount"] = len((row.get("moves") or "").split())
+    summary["analysisJson"] = ""
+    try:
+        data = json.loads(row.get("analysisJson") or "{}")
+        if row.get("gameType") == "fourplayer":
+            for seat in data["seats"].values():
+                if not seat.get("isBot"):
+                    ids.add(seat.get("id"))
+            summary["movesCount"] = int(data.get("moveCount") or 0)
+            summary["fourInfo"] = json.dumps({
+                "moveCount": summary["movesCount"], "seats": {
+                    color: {k: seat.get(k) for k in ("id", "name", "pts", "isBot")}
+                    for color, seat in data["seats"].items()
+                }
+            })
+        elif row.get("gameType") == "chess" and data:
+            counts = {s: {"brilliant": int(data.get("counts", {}).get(s, {}).get("brilliant", 0))}
+                      for s in ("w", "b")}
+            details = [{"cls": "brilliant", "mover": m.get("mover"), "ply": int(m.get("ply", 0)),
+                        "san": str(m.get("san", ""))[:18]} for m in data.get("moveDetails", [])
+                       if type(m) is dict and m.get("cls") == "brilliant"][:32]
+            summary["analysisJson"] = json.dumps({"opening": str(data.get("opening") or "")[:90],
+                                                 "counts": counts, "moveDetails": details}, separators=(",", ":"))
+    except (ValueError, TypeError, KeyError, AttributeError):
+        if row.get("gameType") == "fourplayer":
+            raise HTTPException(409, "Unreadable seats")
+    members = sorted(i for i in ids if type(i) is int and i > 0)
+    if not members:
+        raise HTTPException(409, "Missing participants")
+    return members, summary
+
+
+def _history_sync(body):
+    global _history_configured
+    if not mongo_ready or mongo_client is None:
+        raise HTTPException(503, "History unavailable")
+    from pymongo.write_concern import WriteConcern
+    from pymongo.read_concern import ReadConcern
+    store = mongo_client[MONGODB_DB].get_collection(
+        "game_history", write_concern=WriteConcern(w="majority", wtimeout=4000),
+        read_concern=ReadConcern("majority"))
+    if not _history_configured:
+        store.create_index([("members", 1), ("updated", -1)])
+        store.create_index([("members", 1), ("created", 1)])
+        _history_configured = True
+    op = body.get("op")
+    gid = body.get("id")
+    if op in ("get", "put", "exists"):
+        if not isinstance(gid, str) or not 1 <= len(gid) <= 64:
+            raise HTTPException(400, "Invalid game")
+        if op == "exists":
+            marker = store.find_one({"_id": gid}, {"deleted": 1})
+            return {"exists": bool(marker), "readable": bool(marker and not marker.get("deleted"))}
+        if op == "get":
+            doc = store.find_one({"_id": gid}, {"game": 1})
+            return {"game": doc.get("game") if doc else None}
+        row = body.get("game")
+        if not isinstance(row, dict) or row.get("id") != gid or row.get("status") not in _HISTORY_FINAL:
+            raise HTTPException(400, "Expected finished game")
+        members, summary = _history_summary(row)
+        version = int(row["version"])
+        stamp = int(row["updatedAt"])
+        chat = int(row.get("chatVersion") or 0)
+        doc = {"_id": gid, "members": members, "version": version, "updated": stamp,
+               "created": int(row["createdAt"]), "chat": chat, "summary": summary, "game": row}
+        # A delayed retry must never replace a newer revision or a deletion marker.
+        result = store.replace_one({"_id": gid, "deleted": {"$ne": True},
+                                    "members": members, "created": doc["created"],
+                                    "version": {"$lte": version}, "chat": {"$lte": chat},
+                                    "updated": {"$lte": stamp}}, doc, upsert=True)
+        if not result.acknowledged or store.find_one({"_id": gid}) != doc:
+            raise HTTPException(409, "Retry with current game")
+        return {"verified": True, "id": gid, "version": version, "chat": chat}
+
+    uid = body.get("uid")
+    if type(uid) is not int or uid <= 0:
+        raise HTTPException(400, "Missing user")
+    if op == "list":
+        n = min(100, max(1, int(body.get("limit", 50))))
+        rows = store.find({"members": uid}, {"summary": 1}).sort("updated", -1).limit(n)
+        first = store.find_one({"members": uid}, {"created": 1}, sort=[("created", 1)])
+        return {"rows": [d["summary"] for d in rows], "first": first["created"] if first else 0}
+    # A separate short-lived approval is bound to the user and a fixed cutoff.
+    approvals = mongo_client[MONGODB_DB]["game_history_approvals"]
+    if op == "preview":
+        cutoff = int(time.time()) - 1
+        token = secrets.token_hex(8)
+        approvals.create_index("expires", expireAfterSeconds=0)
+        approvals.replace_one({"_id": uid}, {"_id": uid, "token": token, "cutoff": cutoff,
+                              "expires": datetime.fromtimestamp(cutoff + 300, timezone.utc)}, upsert=True)
+        count = store.count_documents({"members": uid, "updated": {"$lte": cutoff}})
+        count += store.count_documents({"cleanupFor": uid, "deleted": True})
+        return {"count": count, "token": token, "cutoff": cutoff}
+    token = body.get("token")
+    if not isinstance(token, str) or len(token) != 16:
+        raise HTTPException(403, "Approval required")
+    auth = {"_id": uid, "token": token, "expires": {"$gt": datetime.now(timezone.utc)}}
+    if op == "confirm":
+        grant = approvals.find_one_and_delete(auth)
+        if not grant:
+            raise HTTPException(403, "Expired or used")
+        ticket = secrets.token_hex(16)
+        approvals.insert_one({"_id": ticket, "uid": uid, "token": token, "cutoff": grant["cutoff"],
+                              "expires": grant["expires"]})
+        return {"ticket": ticket, "cutoff": grant["cutoff"]}
+    ticket = body.get("ticket")
+    if op in ("erase", "cleaned") and isinstance(ticket, str):
+        grant = approvals.find_one({**auth, "_id": ticket, "uid": uid})
+        if not grant:
+            raise HTTPException(403, "Expired")
+        match = {"members": uid, "updated": {"$lte": grant["cutoff"]}}
+        ids = body.get("ids", [])
+        if not isinstance(ids, list) or len(ids) > 20 or any(type(i) is not str for i in ids):
+            raise HTTPException(400, "Bad batch")
+        if op == "cleaned":
+            store.update_many({"_id": {"$in": ids}, "cleanupFor": uid, "deleted": True},
+                              {"$unset": {"cleanupFor": ""}})
+            return {"cleaned": True}
+        if not ids:
+            ids = [d["_id"] for d in store.find({"cleanupFor": uid, "deleted": True}, {"_id": 1}).limit(20)]
+        if not ids:
+            ids = [d["_id"] for d in store.find(match, {"_id": 1}).limit(20)]
+        # A failed request must leave a retry path for chat cleanup. After the
+        # SQLite acknowledgement only the game ID remains to block stale uploads.
+        for key in ids:
+            if store.find_one({"_id": key, "deleted": True}, {"_id": 1}):
+                continue
+            store.replace_one({**match, "_id": key}, {"_id": key, "deleted": True, "cleanupFor": uid}, upsert=True)
+        return {"ids": ids}
+    raise HTTPException(400, "Unknown action")
+
+
+@app.post("/internal/history", include_in_schema=False)
+async def game_history(request: Request):
+    auth = request.headers.get("authorization", "").encode()
+    if len(_HISTORY_KEY) < 32 or not hmac.compare_digest(auth, ("Bearer " + _HISTORY_KEY).encode()):
+        raise HTTPException(403, "Forbidden")
+    async with _history_slots:
+        raw = bytearray()
+        async for chunk in request.stream():
+            if len(raw) + len(chunk) > 2_500_000:
+                raise HTTPException(413, "Game too large")
+            raw.extend(chunk)
+        try:
+            body = json.loads(raw)
+            if type(body) is not dict:
+                raise ValueError()
+            result = await asyncio.to_thread(_history_sync, body)
+            return {"ok": True, **result}
+        except HTTPException:
+            raise
+        except (TypeError, ValueError, KeyError):
+            raise HTTPException(400, "Invalid game data") from None
+        except Exception:
+            raise HTTPException(503, "History temporarily unavailable") from None
+
+
 def _mongo_fetch_many_sync(keys: List[str]) -> Dict[str, Dict[str, Any]]:
     if not mongo_ready or mongo_fen_col is None or not keys:
         return {}
