@@ -341,6 +341,9 @@ def cache_get(board: chess.Board, min_depth: int, need_second: bool) -> Optional
     entry = fen_cache.get(key)
     if entry is None:
         return None
+    if not legal_pv_head(board, entry.get("bestMove", "")):
+        fen_cache.pop(key, None)
+        return None
     if entry.get("depth", 0) < min_depth:
         return None
     if need_second and not entry.get("hasMultiPv", False):
@@ -367,7 +370,7 @@ def cache_put(board: chess.Board, ev: Dict[str, Any], has_multi_pv: bool) -> Non
         # Never let a MultiPV=1 entry degrade a MultiPV=2 entry, or shallower overwrite deeper
         if prev_mpv and not has_multi_pv:
             return
-        if prev_d > new_d and (prev_mpv or not has_multi_pv):
+        if prev_d > new_d:
             return
     stored = {
         "whiteCp": ev["whiteCp"],
@@ -388,11 +391,28 @@ def cache_put(board: chess.Board, ev: Dict[str, Any], has_multi_pv: bool) -> Non
 # ---------------------------------------------------------------------------
 # Permanent MongoDB FEN Cache (Non-Blocking, Graceful Fallback)
 # ---------------------------------------------------------------------------
+_mongo_retry_after = 0.0
+_mongo_connect_lock = asyncio.Lock()
+
+
+async def ensure_archive_connection() -> None:
+    # A cold start may lose its first MongoDB connection. Retry in one worker
+    # with backoff rather than leaving the archive disabled until a redeploy.
+    global _mongo_retry_after
+    if mongo_ready or not MONGODB_URI:
+        return
+    async with _mongo_connect_lock:
+        if not mongo_ready and time.monotonic() >= _mongo_retry_after:
+            _mongo_retry_after = time.monotonic() + 20
+            await asyncio.to_thread(_mongo_init_sync)
+
+
 def _mongo_init_sync() -> bool:
     global mongo_client, mongo_fen_col, mongo_ready
     if not MONGODB_URI or MongoClient is None:
         mongo_ready = False
         return False
+    client = None
     try:
         client = MongoClient(
             MONGODB_URI,
@@ -415,7 +435,9 @@ def _mongo_init_sync() -> bool:
         print(f"[mongo] connected to {MONGODB_DB}.fen_cache")
         return True
     except Exception as exc:
-        print(f"[mongo] init skipped/failed: {exc}")
+        if client is not None:
+            client.close()
+        print(f"[mongo] connection unavailable ({type(exc).__name__})")
         mongo_ready = False
         return False
 
@@ -427,7 +449,7 @@ from fastapi import Request
 
 _HISTORY_KEY = os.getenv("WCHESS_ARCHIVE_KEY", "").strip()
 _HISTORY_FINAL = {"checkmate", "stalemate", "draw", "resigned", "timeout", "cancelled",
-                  "three_check", "atomic_blast", "antichess_win", "fourplayer_over"}
+                  "three_check", "beacons_win", "atomic_blast", "antichess_win", "fourplayer_over"}
 _history_slots = asyncio.Semaphore(2)
 _history_configured = False
 
@@ -585,6 +607,7 @@ async def game_history(request: Request):
             body = json.loads(raw)
             if type(body) is not dict:
                 raise ValueError()
+            await ensure_archive_connection()
             result = await asyncio.to_thread(_history_sync, body)
             return {"ok": True, **result}
         except HTTPException:
@@ -665,7 +688,8 @@ async def mongo_prefetch_boards(boards: List[chess.Board]) -> int:
     loaded = 0
     for k, entry in docs.items():
         prev = fen_cache.get(k)
-        if prev is not None and prev.get("depth", 0) >= entry.get("depth", 0):
+        if prev is not None and (prev.get("depth", 0) >= entry.get("depth", 0)
+                                 or (prev.get("hasMultiPv") and not entry.get("hasMultiPv"))):
             continue
         fen_cache[k] = entry
         fen_cache.move_to_end(k)
@@ -688,10 +712,9 @@ async def mongo_fetch_one(board: chess.Board, min_depth: int, need_second: bool)
     entry = docs.get(key)
     if not entry:
         return None
-    fen_cache[key] = entry
-    fen_cache.move_to_end(key)
-    while len(fen_cache) > FEN_CACHE_MAX:
-        fen_cache.popitem(last=False)
+    if not legal_pv_head(board, entry.get("bestMove", "")):
+        return None
+    cache_put(board, entry, bool(entry.get("hasMultiPv")))
     if entry.get("depth", 0) < min_depth:
         return None
     if need_second and not entry.get("hasMultiPv", False) and board.legal_moves.count() > 1:
@@ -755,7 +778,7 @@ async def on_startup():
             print(f"[startup] engine init warning: {exc}")
     start_lichess_loader(OPENINGS)
     if MONGODB_URI:
-        asyncio.create_task(asyncio.to_thread(_mongo_init_sync))
+        asyncio.create_task(ensure_archive_connection())
 
 
 @app.on_event("shutdown")
@@ -1222,6 +1245,13 @@ async def fetch_syzygy_tablebase(board: chess.Board) -> Optional[Dict[str, Any]]
         return None
 
 
+def legal_pv_head(board: chess.Board, uci: str) -> bool:
+    try:
+        return chess.Move.from_uci(uci) in board.legal_moves
+    except (TypeError, ValueError):
+        return False
+
+
 async def fetch_lichess_cloud(board: chess.Board, multi_pv: int = 2) -> Optional[Dict[str, Any]]:
     if not USE_LICHESS_CLOUD or http_client is None:
         return None
@@ -1261,6 +1291,14 @@ async def fetch_lichess_cloud(board: chess.Board, multi_pv: int = 2) -> Optional
 
         top = parse_pv_item(pvs[0])
         second = parse_pv_item(pvs[1]) if len(pvs) > 1 else None
+        # Reject incomplete or stale cloud lines before caching them.
+        if not legal_pv_head(board, top["bestMove"]) or int(data.get("depth") or 0) < 10:
+            return None
+        if second and (not legal_pv_head(board, second["bestMove"]) or
+                       second["bestMove"] == top["bestMove"]):
+            second = None
+        if multi_pv > 1 and not second and board.legal_moves.count() > 1:
+            return None
         STATS["cloudHits"] += 1
         result = {
             "whiteCp": top["whiteCp"],
@@ -1349,6 +1387,21 @@ async def eval_with_stockfish(
 # 2-Pass Critical Position Selector & Gate-6 Brilliant Verifier
 # ---------------------------------------------------------------------------
 
+def assessed_loss(board: chess.Board, move: chess.Move, before: Dict[str, Any],
+                  wp_before: float, wp_after: float) -> float:
+    # Two independent searches can disagree at the horizon. The top choice
+    # and a forced reply have no better alternative at this position.
+    if move.uci() == before.get("bestMove") or board.legal_moves.count() == 1:
+        return 0.0
+    return max(0.0, wp_before - wp_after)
+
+
+def concedes_mate(before: Dict[str, Any], after: Dict[str, Any], color: chess.Color) -> bool:
+    sign = 1 if color == chess.WHITE else -1
+    return ((after.get("whiteMate") or 0) * sign < 0 and
+            (before.get("whiteMate") or 0) * sign >= 0)
+
+
 def classify_live_pass1_ply(
     ply: int,
     boards: List[chess.Board],
@@ -1373,7 +1426,7 @@ def classify_live_pass1_ply(
     wp_a_w = win_prob_white(after["whiteCp"], after["whiteMate"])
     wp_b = wp_b_w if mover == "w" else (100.0 - wp_b_w)
     wp_a = wp_a_w if mover == "w" else (100.0 - wp_a_w)
-    wp_loss = max(0.0, wp_b - wp_a)
+    wp_loss = assessed_loss(board_b, mv, before, wp_b, wp_a)
 
     wp_sec_gap: Optional[float] = None
     if before.get("secondCp") is not None or before.get("secondMate") is not None:
@@ -1405,10 +1458,12 @@ def classify_live_pass1_ply(
         and ((mover == "w" and before_mate > 0) or (mover == "b" and before_mate < 0))
     )
 
+    if not is_best and wp_loss > 0 and concedes_mate(before, after, mover_bool):
+        return "blunder"
     if opening_name and ply <= opening_plies and wp_loss <= 4.0:
         return "book"
-    if opening_name and ply <= min(12, opening_plies + 2) and before.get("source") == "cloud" and wp_loss <= 1.8:
-        return "book"
+    if board_b.legal_moves.count() == 1:
+        return "best"
 
     if ply > 4:
         passed_1_5, _ = check_brilliant_gates_1_to_5(
@@ -1468,7 +1523,7 @@ def select_critical_plies(
 
     def needs_deepening(idx: int) -> bool:
         ev = evals[idx]
-        if ev.get("source") in ("terminal", "cloud", "syzygy"):
+        if ev.get("source") in ("terminal", "syzygy"):
             return False
         if ev.get("depth", 0) >= pass2_depth:
             return False
@@ -1485,14 +1540,20 @@ def select_critical_plies(
         wp_swing = abs(win_probs_w[i + 1] - win_probs_w[i])
         wp_loss = max(0.0, wp_b - wp_a)
 
+        # Recheck borderline labels and suspicious drops on an engine's own
+        # suggested line. The existing second-pass position budget is unchanged.
         score = 0.0
+        if wp_loss > 0 and min(abs(wp_loss-cut) for cut in (1.6, 4.8, 9.5, 16, 25)) < 1.0:
+            score += 8.0
+        if wp_loss >= 5 and mv.uci() == evals[i].get("bestMove"):
+            score += 18.0
         if wp_swing >= 7.0:
             score += wp_swing
 
         # Mate appeared or disappeared
         b_mate = evals[i].get("whiteMate")
         a_mate = evals[i + 1].get("whiteMate")
-        if (b_mate is None) != (a_mate is None):
+        if (b_mate is None) != (a_mate is None) or (b_mate or 0) * (a_mate or 0) < 0:
             score += 25.0
 
         # Candidate sacrifice (non-pawn moved onto attacked square or losing material)
@@ -1533,6 +1594,7 @@ async def verify_brilliant_candidates(
     parsed_moves: List[chess.Move],
     evals: List[Dict[str, Any]],
     verify_depth: int = 14,
+    ply_offset: int = 0,
 ) -> Set[int]:
     """
     Gate 6 (PV-Verified Acceptance Check):
@@ -1546,7 +1608,11 @@ async def verify_brilliant_candidates(
 
     for i, mv in enumerate(parsed_moves):
         ply = i + 1
-        if ply <= 4 or checks_done >= 4:
+        if ply + ply_offset <= 4:
+            continue
+        if checks_done >= 4:
+            # Do not award unverified sacrifices beyond this job's verification budget.
+            rejected.add(ply)
             continue
 
         board_b = boards[i]
@@ -1558,7 +1624,7 @@ async def verify_brilliant_candidates(
 
         wp_b = win_probs_w[i] if mover == "w" else (100.0 - win_probs_w[i])
         wp_a = win_probs_w[ply] if mover == "w" else (100.0 - win_probs_w[ply])
-        wp_loss = max(0.0, wp_b - wp_a)
+        wp_loss = assessed_loss(board_b, mv, before, wp_b, wp_a)
 
         wp_sec_gap: Optional[float] = None
         if before.get("secondCp") is not None or before.get("secondMate") is not None:
@@ -1639,6 +1705,7 @@ def build_final_report(
     white_rating: Optional[int] = None,
     black_rating: Optional[int] = None,
     rejected_brilliant_plies: Optional[Set[int]] = None,
+    ply_offset: int = 0,
 ) -> Dict[str, Any]:
     rejected_brilliants = rejected_brilliant_plies or set()
     uci_moves = [m.uci() for m in parsed_moves]
@@ -1681,7 +1748,7 @@ def build_final_report(
         wp_after_w = win_probs_white[ply]
         wp_before = wp_before_w if mover == "w" else (100.0 - wp_before_w)
         wp_after = wp_after_w if mover == "w" else (100.0 - wp_after_w)
-        wp_loss = max(0.0, wp_before - wp_after)
+        wp_loss = assessed_loss(board_before, mv, before, wp_before, wp_after)
 
         # Gap between #1 and #2 engine choice (from MultiPV=2)
         wp_second_gap: Optional[float] = None
@@ -1732,7 +1799,7 @@ def build_final_report(
 
         # Check Brilliant (Gates 1-5 + Gate 6 acceptance verification)
         is_brilliant = False
-        if ply > 4 and ply not in rejected_brilliants:
+        if ply + ply_offset > 4 and ply not in rejected_brilliants:
             passed_1_5, _ = check_brilliant_gates_1_to_5(
                 board_before=board_before,
                 board_after=board_after,
@@ -1750,14 +1817,16 @@ def build_final_report(
 
         # Classification Hierarchy (with exact opening-book ply boundary)
         cls = "good"
-        if opening and ply <= opening_plies and wp_loss <= 4.0:
+        if not is_best and wp_loss > 0 and concedes_mate(before, after, mover_bool):
+            cls = "blunder"
+        elif opening and ply <= opening_plies and wp_loss <= 4.0:
             cls = "book"
-        elif opening and ply <= min(12, opening_plies + 2) and before.get("source") == "cloud" and wp_loss <= 1.8:
-            cls = "book"
+        elif board_before.legal_moves.count() == 1:
+            cls = "best"
         elif is_brilliant:
             cls = "brilliant"
         elif (
-            ply > 6
+            ply + ply_offset > 6
             and (is_best or wp_loss <= 1.2)
             and wp_after >= 45.0
             and not (is_recapture and captured_val >= 5)
@@ -1914,7 +1983,9 @@ class AnalyzeRequest(BaseModel):
 
 
 class EvalFenRequest(BaseModel):
-    fen: str
+    fen: str = Field(max_length=180)
+    parentFen: Optional[str] = Field(default=None, max_length=180)
+    move: Optional[str] = Field(default=None, max_length=5)
     depth: int = Field(default=14, ge=8, le=18)
 
 
@@ -2126,56 +2197,80 @@ async def avatar_image(url: str = Query(..., min_length=10, max_length=512)):
     )
 
 
-@app.post("/eval")
-async def eval_single_fen(req: EvalFenRequest):
-    try:
-        board = chess.Board(req.fen)
-    except Exception:
-        raise HTTPException(status_code=400, detail="Invalid FEN")
-
-    STATS["totalBranchEvals"] += 1
-    target_d = min(req.depth, 15)
-
-    def format_eval_resp(ev: Dict[str, Any]) -> Dict[str, Any]:
-        bm = ev.get("bestMove", "")
-        return {
-            "whiteCp": ev["whiteCp"],
-            "whiteMate": ev["whiteMate"],
-            "bestMove": bm,
-            "bestMoveSan": uci_to_san(board, bm) if bm else "",
-            "pv": pv_uci_to_san(board, ev.get("pv", ""), max_moves=8) or ev.get("pv", ""),
-            "depth": ev.get("depth", target_d),
-            "source": ev.get("source", "stockfish"),
-        }
-
+async def review_position(board: chess.Board, target_d: int, *, pair: bool) -> Dict[str, Any]:
     term = check_terminal_board(board, depth=target_d)
     if term is not None:
-        return format_eval_resp(term)
-
-    cached = cache_get(board, min_depth=target_d, need_second=False)
+        return term
+    cached = cache_get(board, min_depth=target_d, need_second=pair)
+    if cached is None:
+        cached = await mongo_fetch_one(board, min_depth=target_d, need_second=pair)
     if cached is not None:
-        return format_eval_resp(cached)
-
-    mcached = await mongo_fetch_one(board, min_depth=target_d, need_second=False)
-    if mcached is not None:
-        return format_eval_resp(mcached)
-
+        return cached
     syz = await fetch_syzygy_tablebase(board)
     if syz is not None:
-        return format_eval_resp(syz)
-
-    cloud = await fetch_lichess_cloud(board, multi_pv=1)
-    if cloud is not None:
-        return format_eval_resp(cloud)
-
-    ev = await eval_with_stockfish(board, depth=target_d, multi_pv=1, time_cap=0.60, use_cache=False, priority=1)
+        return syz
+    if USE_LICHESS_CLOUD:
+        cloud = await fetch_lichess_cloud(board, multi_pv=2 if pair else 1)
+        if cloud and cloud["depth"] >= target_d:
+            return cloud
+    ev = await eval_with_stockfish(board, depth=target_d, multi_pv=2 if pair else 1,
+                                   time_cap=0.65 if pair else 0.60, use_cache=True, priority=1)
+    if not legal_pv_head(board, ev.get("bestMove", "")):
+        raise HTTPException(503, "Evaluation unavailable")
     if mongo_ready and can_use_position_cache(board):
         key = board_epd_key(board)
         if key in fen_cache:
             asyncio.create_task(mongo_save_entries_bg([(key, dict(fen_cache[key]))]))
-    return format_eval_resp(ev)
+    return ev
 
 
+@app.post("/eval")
+async def eval_single_fen(req: EvalFenRequest):
+    parent = None
+    try:
+        board = chess.Board(req.fen)
+        if not board.is_valid():
+            raise ValueError()
+        if req.parentFen is not None or req.move is not None:
+            if not req.parentFen or not req.move:
+                raise ValueError()
+            parent = chess.Board(req.parentFen)
+            if not parent.is_valid() or not legal_pv_head(parent, req.move) or check_terminal_board(parent):
+                raise ValueError()
+            move = chess.Move.from_uci(req.move)
+            played = parent.copy(stack=False)
+            played.push(move)
+            if played.fen() != board.fen():
+                raise ValueError()
+            board = played
+    except (ValueError, IndexError, TypeError):
+        raise HTTPException(status_code=400, detail="Invalid position or variation") from None
+
+    STATS["totalBranchEvals"] += 1
+    target_d = min(req.depth, 15)
+    if parent is not None:
+        # Validate both positions before spending any search time. Sequential
+        # searches share the normal queue, hash and transposition cache.
+        before = await review_position(parent, target_d, pair=True)
+        after = await review_position(board, target_d, pair=True)
+        # This is a slice of an existing game. Do not grade every variation
+        # as move one. Keep the normal sacrifice acceptance check here too.
+        offset = parent.ply()
+        rejected = await verify_brilliant_candidates([parent, board], [move], [before, after],
+                                                     verify_depth=target_d, ply_offset=offset)
+        result = build_final_report("variation", parent.fen(), [parent, board], [move],
+                                    [parent.san(move)], [before, after], target_d,
+                                    rejected_brilliant_plies=rejected, ply_offset=offset)
+        result["moveDetails"][0]["ply"] = offset + 1
+        return {**result["evals"][1], "source": after.get("source", "stockfish"),
+                "detail": result["moveDetails"][0]}
+
+    ev = await review_position(board, target_d, pair=False)
+    bm = ev.get("bestMove", "")
+    return {"whiteCp": ev["whiteCp"], "whiteMate": ev["whiteMate"], "bestMove": bm,
+            "bestMoveSan": uci_to_san(board, bm) if bm else "",
+            "pv": pv_uci_to_san(board, ev.get("pv", ""), max_moves=8) or ev.get("pv", ""),
+            "depth": ev.get("depth", target_d), "source": ev.get("source", "stockfish")}
 
 
 @app.post("/bot-move")
@@ -2371,6 +2466,8 @@ async def analyze_game_sse(req: AnalyzeRequest):
 
                 if ev is None and USE_LICHESS_CLOUD and consecutive_cloud_misses < 3 and ply <= 34:
                     ev = await fetch_lichess_cloud(bd, multi_pv=2)
+                    if ev and ev["depth"] < pass1_depth:
+                        ev = None
                     if ev is None:
                         consecutive_cloud_misses += 1
                     else:
@@ -2437,7 +2534,9 @@ async def analyze_game_sse(req: AnalyzeRequest):
                     time_cap=pass2_time,
                     use_cache=True,
                 )
-                evals[c_ply] = deep_ev
+                if (deep_ev.get("depth", 0) >= evals[c_ply].get("depth", 0) and
+                        legal_pv_head(bd, deep_ev.get("bestMove", ""))):
+                    evals[c_ply] = deep_ev
                 if mongo_ready and can_use_position_cache(bd):
                     mongo_dirty_keys.add(board_epd_key(bd))
                 pct = 84 + round(((idx_c + 1) / total_crit) * 14)
