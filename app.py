@@ -496,6 +496,9 @@ def _history_sync(body):
     global _history_configured
     if not mongo_ready or mongo_client is None:
         raise HTTPException(503, "History unavailable")
+    if body.get("op") == "groups":
+        from groups import dispatch
+        return dispatch(mongo_client[MONGODB_DB], body)
     from pymongo.write_concern import WriteConcern
     from pymongo.read_concern import ReadConcern
     store = mongo_client[MONGODB_DB].get_collection(
