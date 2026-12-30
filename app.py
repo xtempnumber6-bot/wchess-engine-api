@@ -537,6 +537,16 @@ def _history_sync(body):
     uid = body.get("uid")
     if type(uid) is not int or uid <= 0:
         raise HTTPException(400, "Missing user")
+    if op == "pair":
+        opponent = body.get("opponent")
+        if type(opponent) is not int or opponent == uid or not opponent:
+            raise HTTPException(400, "Invalid opponent")
+        fields = ("id", "whiteId", "blackId", "status", "winner", "updatedAt", "gameType")
+        rows = store.find({"members": uid, "summary.gameType": {"$ne": "fourplayer"},
+                           "$or": [{"summary.whiteId": a, "summary.blackId": b}
+                                   for a, b in ((uid, opponent), (opponent, uid))]},
+                          {"summary." + k: 1 for k in fields})
+        return {"rows": [doc["summary"] for doc in rows]}
     if op == "list":
         n = min(100, max(1, int(body.get("limit", 50))))
         rows = store.find({"members": uid}, {"summary": 1}).sort("updated", -1).limit(n)
@@ -2398,8 +2408,7 @@ async def pick_human_bot_move(req: BotMoveRequest):
     return {"ok": True, "uci": chosen_mv.uci(), "san": board.san(chosen_mv), "source": "human_sf"}
 
 
-@app.post("/analyze")
-async def analyze_game_sse(req: AnalyzeRequest):
+def replay_game(req: AnalyzeRequest):
     if not req.moves:
         raise HTTPException(status_code=400, detail="No moves provided")
     if len(req.moves) > 350:
@@ -2408,6 +2417,8 @@ async def analyze_game_sse(req: AnalyzeRequest):
     start_fen = req.startFen if req.startFen else chess.STARTING_FEN
     try:
         cur_board = chess.Board(start_fen)
+        if not cur_board.is_valid():
+            raise ValueError()
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid startFen")
 
@@ -2429,6 +2440,74 @@ async def analyze_game_sse(req: AnalyzeRequest):
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid move at ply {idx + 1}: {exc}")
 
+    return start_fen, boards, parsed_moves, san_moves
+
+
+# Low-priority, shallow previews never replace a saved Game Review.
+_preview_slots = asyncio.Semaphore(2)
+
+
+@app.post("/quick-scan")
+async def quick_scan(req: AnalyzeRequest, request: Request):
+    if _preview_slots.locked():
+        raise HTTPException(429, "Preview busy")
+    async with _preview_slots:
+        fen, boards, moves, _ = replay_game(req)
+        opening = detect_opening([m.uci() for m in moves]) if fen == chess.STARTING_FEN else ("", 0)
+        counts = {"w": {}, "b": {}}
+        evals = []
+        for ply, board in enumerate(boards):
+            if await request.is_disconnected():
+                raise HTTPException(499, "Preview closed")
+            ev = await eval_with_stockfish(board, depth=7, multi_pv=2, time_cap=0.045, priority=3)
+            evals.append(ev)
+            if ply:
+                cls = classify_live_pass1_ply(ply, boards, moves, evals, *opening)
+                side = counts["w" if boards[ply - 1].turn else "b"]
+                side[cls] = side.get(cls, 0) + 1
+        return {"counts": counts}
+
+
+# Single-worker Render process. Only progress is mirrored. Final reports and
+# ownership stay with the Telegram game lock and SaveAnalysis.
+_live_progress = {}
+
+
+def progress_key(req: AnalyzeRequest):
+    return (req.gameId, req.startFen or chess.STARTING_FEN, tuple(req.moves), req.depth)
+
+
+@app.post("/analysis-progress")
+async def follow_analysis(req: AnalyzeRequest):
+    if not 1 <= len(req.moves) <= 350 or req.gameId == "custom":
+        raise HTTPException(400, "Expected a shared match")
+    key = progress_key(req)
+
+    async def follow():
+        # The lock can be visible before the owner reaches Render.
+        for _ in range(40):
+            events = _live_progress.get(key)
+            if events is not None:
+                break
+            await asyncio.sleep(0.25)
+        else:
+            return
+        sent = 0
+        while True:
+            while sent < len(events):
+                yield events[sent]
+                sent += 1
+            if _live_progress.get(key) is not events:
+                return
+            await asyncio.sleep(0.25)
+
+    return StreamingResponse(follow(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
+
+@app.post("/analyze")
+async def analyze_game_sse(req: AnalyzeRequest):
+    start_fen, boards, parsed_moves, san_moves = replay_game(req)
     target_depth = min(max(req.depth, 12), 17)
     is_deep_mode = target_depth >= 15
 
@@ -2441,6 +2520,10 @@ async def analyze_game_sse(req: AnalyzeRequest):
 
     async def event_stream():
         STATS["queueWaiting"] += 1
+        key = progress_key(req)
+        events = []
+        if req.gameId != "custom":
+            _live_progress[key] = events
         try:
             total_positions = len(boards)
             evals: List[Dict[str, Any]] = []
@@ -2512,7 +2595,9 @@ async def analyze_game_sse(req: AnalyzeRequest):
                         "source": ev["source"],
                     },
                 }
-                yield f"event: progress\ndata: {json.dumps(payload)}\n\n"
+                event = f"event: progress\ndata: {json.dumps(payload)}\n\n"
+                events.append(event)
+                yield event
                 await asyncio.sleep(0)
 
             # ---------------- PASS 2: Deep Sniper on Critical Turning Points ----------------
@@ -2550,7 +2635,9 @@ async def analyze_game_sse(req: AnalyzeRequest):
                     "mover": mover,
                     "eval": None,
                 }
-                yield f"event: progress\ndata: {json.dumps(payload)}\n\n"
+                event = f"event: progress\ndata: {json.dumps(payload)}\n\n"
+                events.append(event)
+                yield event
                 await asyncio.sleep(0)
 
             # ---------------- GATE 6: PV-Verified Brilliant Acceptance Check ----------------
@@ -2583,6 +2670,8 @@ async def analyze_game_sse(req: AnalyzeRequest):
         except Exception as exc:
             yield f"event: error\ndata: {json.dumps({'error': str(exc)})}\n\n"
         finally:
+            if _live_progress.get(key) is events:
+                _live_progress.pop(key)
             STATS["queueWaiting"] = max(0, STATS["queueWaiting"] - 1)
 
     return StreamingResponse(
