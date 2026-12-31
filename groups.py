@@ -170,7 +170,7 @@ def dispatch(db, data):
         members = {p["_id"]: p for p in profiles.find({"_id": {"$in": ids}})}
         return dict(group=summary(g), members=[dict(id=i, name=display_name(i, members.get(i, {}).get("name", "Player")),
                     muted=moderator and str(i) in g.get("mutes", {}),
-                    photo=members.get(i, {}).get("photo", ""), admin=i == g["owner"]) for i in ids],
+                    photo=members.get(i, {}).get("photo", ""), admin=(gid != "main" and i == g["owner"])) for i in ids],
                     more=start+30 < len(g["members"]))
     if action == "reports" and moderator:
         return dict(reports=[dict(text=r["text"], reason=r["reason"], author=r["author"], id=r["post"])
@@ -188,7 +188,8 @@ def dispatch(db, data):
         for post in page:
             post["id"] = str(post.pop("_id"))
             post["mine"] = post["uid"] == uid
-            post["admin"] = post["uid"] == g["owner"]
+            post["admin"] = (gid != "main" and post["uid"] == g["owner"])
+            post["muted"] = moderator and str(post["uid"]) in g.get("mutes", {})
             post["author"] = display_name(post["uid"], post["author"])
         return dict(group=summary(g), messages=page, more=len(items) > 30)
     if action == "remove" and moderator:

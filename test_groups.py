@@ -86,13 +86,18 @@ class GroupsTest(unittest.TestCase):
         self.assertTrue(self.call('read', 99)['group']['owner'])
         for item, key in [(self.call('info')['members'][0], 'name'),
                           (self.call('read')['messages'][0], 'author')]:
-            self.assertTrue(item['admin'])
+            self.assertFalse(item['admin'])
             self.assertEqual(item[key], 'Abhimanyu')
         self.call('join')
         self.call('send', name='Abhimanyu')
         self.assertFalse(self.call('read')['messages'][-1]['admin'])
         self.call('create', 2)
         owned = self.call('create')['id']
+        self.room = owned
+        self.call('send', name='ClubOwner')
+        self.assertTrue(self.call('info')['members'][0]['admin'])
+        self.assertTrue(self.call('read')['messages'][0]['admin'])
+        self.room = 'main'
         self.assertEqual([r['id'] for r in self.call('list', personal=True)['groups']], ['main', owned])
         self.call('leave')
         self.assertEqual([r['id'] for r in self.call('list', personal=True)['groups']], [owned])
