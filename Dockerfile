@@ -35,6 +35,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY app.py .
 COPY openings_book.py .
 COPY groups.py .
+COPY puzzles.py tactics.zip ./
 
 EXPOSE 8000
 

@@ -496,6 +496,9 @@ def _history_sync(body):
     global _history_configured
     if not mongo_ready or mongo_client is None:
         raise HTTPException(503, "History unavailable")
+    if body.get("op") == "tactics":
+        from puzzles import dispatch
+        return dispatch(mongo_client[MONGODB_DB], body)
     if body.get("op") == "groups":
         from groups import dispatch
         return dispatch(mongo_client[MONGODB_DB], body)

@@ -52,3 +52,30 @@ class GroupsTest(unittest.TestCase):
         self.assertEqual(len(self.call('reports', 99)['reports']), 1)
         self.call('remove', 99, post=post['id'])
         self.assertFalse(self.call('read')['messages'])
+
+    def test_folders_counts_and_abuse(self):
+        self.assertFalse(self.call('list')['hasJoined'])
+        self.call('join')
+        self.call('create', 2)
+        self.assertEqual(len(self.call('list', personal=True)['groups']), 1)
+        self.assertIn('error', self.call('send', text='kIlL yourSelf'))
+        self.assertIn('error', self.call('send', text='a'*1001))
+        self.assertIn('error', self.call('create', title='A'*49))
+        self.assertIn('error', self.call('create', about='x'*401))
+        self.call('send')
+        self.assertIn('error', self.call('send', text='more'))
+        self.db.group_profiles.update_one({'_id': 1}, {'$set': {'sent': 0}})
+        self.assertIn('error', self.call('send', text=' HELLO '))
+        self.assertEqual(self.call('list')['groups'][0]['messages'], 1)
+
+    def test_stickers(self):
+        from io import BytesIO
+        from PIL import Image
+        import base64
+        out = BytesIO()
+        Image.new('RGB', (10, 10)).save(out, 'PNG')
+        image = 'data:image/png;base64,' + base64.b64encode(out.getvalue()).decode()
+        self.call('join')
+        self.assertIn('error', self.call('send', sticker=image))
+        self.assertEqual(self.call('send', 99, sticker=image), {})
+        self.assertTrue(self.call('read')['messages'][0]['sticker'].startswith('data:image/webp;'))

@@ -1,10 +1,43 @@
 """Private Mini App group service. Identity comes from the authenticated TG Cloud bridge."""
 import time
+import re
+import unicodedata
+import base64
+from io import BytesIO
+from PIL import Image
 from bson import ObjectId
 from pymongo.errors import DuplicateKeyError
 from pymongo.write_concern import WriteConcern
 
 _initialized = False
+
+
+def normalized(text):
+    value = unicodedata.normalize("NFKC", text).casefold()
+    value = "".join(c for c in value if unicodedata.category(c) != "Cf")
+    return " ".join(value.split())
+
+
+def abusive(text):
+    value = normalized(text).translate(str.maketrans("0134@$", "oieaas"))
+    return bool(re.search(
+        r"\b(?:motherfucker|fuck\s+you|kill\s+yourself|kys|chutiya|bhosdi(?:ke|ka)|"
+        r"madar\W*ch[o0]d|be?h[ea]?n\W*chod|randi|मादरचोद|बहनचोद|चूतिया)\b", value))
+
+
+def sticker_image(raw):
+    # Decode and re-encode only bounded raster uploads. Never load URLs.
+    if not isinstance(raw, str) or len(raw) > 90000:
+        return None
+    try:
+        image = Image.open(BytesIO(base64.b64decode(raw.split(",", 1)[1], validate=True)))
+        if image.width > 384 or image.height > 384:
+            return None
+        out = BytesIO()
+        image.convert("RGBA").save(out, "WEBP", quality=78)
+        return "data:image/webp;base64," + base64.b64encode(out.getvalue()).decode()
+    except (ValueError, IndexError, OSError, Image.DecompressionBombError):
+        return None
 
 
 def dispatch(db, data):
@@ -33,27 +66,42 @@ def dispatch(db, data):
     def summary(g):
         return dict(id=g["_id"], name=g["name"], photo=g["photo"], about=g["about"],
                     joined=uid in g["members"], count=len(g["members"]), owner=g["owner"] == uid,
-                    moderate=uid in (data["admin"], g["owner"]), last=g.get("last", ""))
+                    canSticker=uid == data["admin"], moderate=uid in (data["admin"], g["owner"]), last=g.get("last", ""))
 
     def profile():
         profiles.update_one({"_id": uid}, {"$set": {"name": data["name"], "photo": data["avatar"]}}, upsert=True)
 
     if action == "list":
         # Sort in Mongo before loading group photos and member lists.
+        joined = bool(rooms.find_one({"active": True, "members": uid}, {"_id": 1}))
+        scope = {"active": True}
+        if joined and data.get("personal"):
+            scope["members"] = uid
         page = list(rooms.aggregate([
-            {"$match": {"active": True}},
+            {"$match": scope},
             {"$project": {"pinned": {"$eq": ["$_id", "main"]}, "count": {"$size": "$members"}}},
             {"$sort": {"pinned": -1, "count": -1, "_id": 1}},
             {"$skip": data["offset"]}, {"$limit": 21},
         ]))
         ids = [entry["_id"] for entry in page[:20]]
         rows = {g["_id"]: summary(g) for g in rooms.find({"_id": {"$in": ids}, "active": True})}
+        totals = posts.aggregate([
+            {"$match": {"room": {"$in": ids}, "removed": {"$ne": True}}},
+            {"$group": {"_id": "$room", "n": {"$sum": 1}}},
+        ])
+        for total in totals:
+            if total["_id"] in rows:
+                rows[total["_id"]]["messages"] = total["n"]
         mine = rooms.find_one({"creator": uid}, {"_id": 1})
-        return dict(groups=[rows[i] for i in ids if i in rows], more=len(page) > 20,
+        return dict(hasJoined=joined, groups=[rows[i] for i in ids if i in rows], more=len(page) > 20,
                     mine=mine["_id"] if mine else None)
     if action in ("create", "edit"):
         title = data["title"]
-        if not title or title.casefold() == "w chess main group":
+        if len(title) > 48 or len(data["about"]) > 400:
+            return dict(error="Name limit 48, description limit 400.")
+        if abusive(title) or abusive(data["about"]):
+            return dict(error="Please use respectful language.")
+        if not normalized(title) or normalized(title) == "w chess main group":
             return dict(error="Choose another group name.")
         fields = dict(name=title, about=data["about"], photo=data["photo"] or data["avatar"])
         if action == "create":
@@ -121,12 +169,38 @@ def dispatch(db, data):
         return dict(error="Join the group first.")
     if action == "send":
         text = data["text"]
-        if not text:
-            return dict(error="Write a message.")
-        if not profiles.update_one({"_id": uid, "$or": [{"sent": {"$exists": False}},
-                                   {"sent": {"$lte": now-800}}]}, {"$set": {"sent": now}}).matched_count:
+        sticker = None
+        if data.get("sticker"):
+            if uid != data["admin"]:
+                return dict(error="Only the bot owner can send stickers.")
+            sticker = sticker_image(data["sticker"])
+            if not sticker:
+                return dict(error="Invalid sticker.")
+            text = "Photo sticker"
+        key = normalized(text)
+        if not key or len(text) > 1000:
+            return dict(error="Write 1–1000 characters.")
+        if abusive(text):
+            return dict(error="Please use respectful language.")
+        if re.search(r"(.)\1{14,}", key) or len(re.findall(r"https?://|t\.me/", key)) > 3:
+            return dict(error="Too much repetition or too many links.")
+        # Conditional write keeps simultaneous posts from bypassing the limits.
+        current = profiles.find_one({"_id": uid}) or {}
+        if sticker:
+            key = sticker[:240]
+        elif data.get("game"):
+            key = "game:" + data["game"]["id"]
+        recent = [r for r in current.get("recent", []) if now-r["time"] < 30000]
+        if (now-current.get("sent", 0) < 1000 or sum(now-r["time"] < 10000 for r in recent) >= 5
+                or any(r["key"] == key for r in recent)):
+            return dict(error="Slow down. Avoid duplicate messages for 30 seconds.")
+        recent.append({"time": now, "key": key})
+        if not profiles.update_one({"_id": uid, "sent": current.get("sent")},
+                                   {"$set": {"sent": now, "recent": recent}}).matched_count:
             return dict(error="Please wait a second.")
         post = dict(room=gid, uid=uid, author=data["name"], text=text, game=data.get("game"), time=now)
+        if sticker:
+            post["sticker"] = sticker
         if data["post"]:
             parent = posts.find_one({"_id": ObjectId(data["post"]), "room": gid, "removed": {"$ne": True}})
             if parent:
@@ -139,6 +213,8 @@ def dispatch(db, data):
         post = posts.find_one({"_id": ObjectId(pid), "room": gid})
         if not post or post["uid"] == uid:
             return dict(error="Message cannot be reported.")
+        if reports.count_documents({"by": uid, "time": {"$gt": now-60000}}, limit=5) >= 5:
+            return dict(error="Please wait before reporting again.")
         try:
             reports.insert_one(dict(room=gid, post=pid, by=uid, reason=data["text"], time=now,
                                     text=post["text"], author=post["author"]))
