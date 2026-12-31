@@ -59,13 +59,17 @@ def dispatch(db, data):
             "about": "Meet players, share games and challenge the community.",
             "photo": "", "members": [data["admin"]]}}, upsert=True)
         rooms.update_one({"_id": "main"}, {"$addToSet": {"members": {"$each": [b["id"] for b in bots]}}})
-        for bot in bots + [{"id": data["admin"], "name": "W Chess Admin"}]:
+        for bot in bots + [{"id": data["admin"], "name": "Abhimanyu"}]:
             profiles.update_one({"_id": bot["id"]}, {"$setOnInsert": {"name": bot["name"]}}, upsert=True)
         _initialized = True
+
+    def display_name(member, name):
+        return "Abhimanyu" if gid == "main" and member == data["admin"] else name
 
     def summary(g):
         return dict(id=g["_id"], name=g["name"], photo=g["photo"], about=g["about"],
                     joined=uid in g["members"], count=len(g["members"]), owner=g["owner"] == uid,
+                    muted=str(uid) in g.get("mutes", {}),
                     canSticker=uid == data["admin"], moderate=uid in (data["admin"], g["owner"]), last=g.get("last", ""))
 
     def profile():
@@ -75,7 +79,7 @@ def dispatch(db, data):
         # Sort in Mongo before loading group photos and member lists.
         joined = bool(rooms.find_one({"active": True, "members": uid}, {"_id": 1}))
         scope = {"active": True}
-        if joined and data.get("personal"):
+        if data.get("personal"):
             scope["members"] = uid
         page = list(rooms.aggregate([
             {"$match": scope},
@@ -120,6 +124,29 @@ def dispatch(db, data):
         return dict(error="Group no longer available.")
     owner = uid == g["owner"]
     moderator = owner or uid == data["admin"]
+    if action in ("muteStatus", "mute", "unmute"):
+        target = data.get("target")
+        if not moderator or type(target) is not int or target == uid or target == data["admin"]:
+            return dict(error="You cannot moderate this player.")
+        if target not in g["members"]:
+            return dict(error="This player is no longer a member.")
+        # Keep the restriction on the room across leave/rejoin. A group creator
+        # cannot override a bot owner restriction, even with a stale popup.
+        key = f"mutes.{target}"
+        by = g.get("mutes", {}).get(str(target))
+        if by == data["admin"] and uid != data["admin"]:
+            return dict(error="Only the bot owner can lift this mute.")
+        if action == "muteStatus":
+            return dict(muted=by is not None)
+        if action == "mute":
+            condition = {key: {"$exists": False}}
+            patch = {"$set": {key: uid}}
+        else:
+            condition = {key: {"$exists": True} if uid == data["admin"] else uid}
+            patch = {"$unset": {key: ""}}
+        if not rooms.update_one({**match, "members": target, **condition}, patch).matched_count:
+            return dict(error="Membership or mute changed. Hold the name again.")
+        return dict(muted=action == "mute")
     if action in ("edit", "delete"):
         if not owner or gid == "main":
             return dict(error="Only the creator can manage this group.")
@@ -141,7 +168,8 @@ def dispatch(db, data):
         start = data["offset"]
         ids = g["members"][start:start+30]
         members = {p["_id"]: p for p in profiles.find({"_id": {"$in": ids}})}
-        return dict(group=summary(g), members=[dict(id=i, name=members.get(i, {}).get("name", "Player"),
+        return dict(group=summary(g), members=[dict(id=i, name=display_name(i, members.get(i, {}).get("name", "Player")),
+                    muted=moderator and str(i) in g.get("mutes", {}),
                     photo=members.get(i, {}).get("photo", ""), admin=i == g["owner"]) for i in ids],
                     more=start+30 < len(g["members"]))
     if action == "reports" and moderator:
@@ -160,6 +188,8 @@ def dispatch(db, data):
         for post in page:
             post["id"] = str(post.pop("_id"))
             post["mine"] = post["uid"] == uid
+            post["admin"] = post["uid"] == g["owner"]
+            post["author"] = display_name(post["uid"], post["author"])
         return dict(group=summary(g), messages=page, more=len(items) > 30)
     if action == "remove" and moderator:
         posts.update_one({"_id": ObjectId(data["post"]), "room": gid}, {"$set": {"removed": True}})
@@ -168,6 +198,8 @@ def dispatch(db, data):
     if uid not in g["members"]:
         return dict(error="Join the group first.")
     if action == "send":
+        if str(uid) in g.get("mutes", {}):
+            return dict(error="You are muted in this group.")
         text = data["text"]
         sticker = None
         if data.get("sticker"):
@@ -198,7 +230,8 @@ def dispatch(db, data):
         if not profiles.update_one({"_id": uid, "sent": current.get("sent")},
                                    {"$set": {"sent": now, "recent": recent}}).matched_count:
             return dict(error="Please wait a second.")
-        post = dict(room=gid, uid=uid, author=data["name"], text=text, game=data.get("game"), time=now)
+        author = display_name(uid, data["name"])
+        post = dict(room=gid, uid=uid, author=author, text=text, game=data.get("game"), time=now)
         if sticker:
             post["sticker"] = sticker
         if data["post"]:
@@ -206,7 +239,7 @@ def dispatch(db, data):
             if parent:
                 post["quote"] = parent["author"] + " · " + parent["text"][:100]
         pid = posts.insert_one(post).inserted_id
-        rooms.update_one(match, {"$set": {"last": data["name"] + " · " + text[:64], "lastId": str(pid)}})
+        rooms.update_one(match, {"$set": {"last": author + " · " + text[:64], "lastId": str(pid)}})
         return {}
     if action == "report":
         pid = data["post"]

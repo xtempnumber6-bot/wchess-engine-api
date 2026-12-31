@@ -79,3 +79,58 @@ class GroupsTest(unittest.TestCase):
         self.assertIn('error', self.call('send', sticker=image))
         self.assertEqual(self.call('send', 99, sticker=image), {})
         self.assertTrue(self.call('read')['messages'][0]['sticker'].startswith('data:image/webp;'))
+
+    def test_main_admin_and_joined_folder(self):
+        self.assertEqual(self.call('list', personal=True)['groups'], [])
+        self.call('send', 99, name='W Chess Admin')
+        self.assertTrue(self.call('read', 99)['group']['owner'])
+        for item, key in [(self.call('info')['members'][0], 'name'),
+                          (self.call('read')['messages'][0], 'author')]:
+            self.assertTrue(item['admin'])
+            self.assertEqual(item[key], 'Abhimanyu')
+        self.call('join')
+        self.call('send', name='Abhimanyu')
+        self.assertFalse(self.call('read')['messages'][-1]['admin'])
+        self.call('create', 2)
+        owned = self.call('create')['id']
+        self.assertEqual([r['id'] for r in self.call('list', personal=True)['groups']], ['main', owned])
+        self.call('leave')
+        self.assertEqual([r['id'] for r in self.call('list', personal=True)['groups']], [owned])
+
+    def test_room_mute(self):
+        self.call('join', 2)
+        club = self.call('create')['id']
+        self.room = club
+        self.call('join', 2)
+        self.call('join', 3)
+        for target in (1, 4, 99, '2', True, None):
+            self.assertIn('error', self.call('mute', target=target))
+        for action in ('muteStatus', 'mute', 'unmute'):
+            self.assertIn('error', self.call(action, 3, target=2))
+        self.assertFalse(self.call('muteStatus', target=2)['muted'])
+        self.assertTrue(self.call('mute', target=2)['muted'])
+        self.assertTrue(self.call('read', 2)['group']['muted'])
+        self.assertTrue(self.call('info')['members'][1]['muted'])
+        self.call('leave', 2)
+        self.call('join', 2)
+        for payload in ({}, {'game':{'id':'chess'}}, {'post':'0'*24}):
+            self.assertIn('muted', self.call('send', 2, **payload)['error'])
+        self.room = 'main'
+        self.assertFalse(self.call('read', 2)['group']['muted'])
+        self.assertIn('error', self.call('mute', target=2))
+        self.room = club
+        self.assertFalse(self.call('unmute', target=2)['muted'])
+        self.assertEqual(self.call('send', 2), {})
+
+    def test_bot_owner_can_moderate_without_joining(self):
+        self.room = self.call('create')['id']
+        self.call('join', 2)
+        self.assertTrue(self.call('mute', 99, target=2)['muted'])
+        self.assertIn('error', self.call('mute', target=2))
+        self.assertIn('error', self.call('unmute', target=2))
+        self.assertFalse(self.call('unmute', 99, target=2)['muted'])
+        self.call('mute', target=2)
+        self.assertFalse(self.call('unmute', 99, target=2)['muted'])
+        self.assertTrue(self.call('mute', 99, target=1)['muted'])
+        self.assertIn('error', self.call('send'))
+        self.assertFalse(self.call('unmute', 99, target=1)['muted'])
