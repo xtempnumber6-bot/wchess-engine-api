@@ -22,11 +22,12 @@ MAX_PEERS = 12
 
 
 class EnginePool:
-    def __init__(self, url, depth, critical_depth=None):
+    def __init__(self, url, depth, critical_depth=None, *, allowed_depths=None):
         url = url.rstrip("/")
         self.url = url if ORIGIN.fullmatch(url) else ""
         self.depth = depth
         self.critical_depth = critical_depth or depth
+        self.allowed_depths = allowed_depths or {depth, self.critical_depth}
         self.secret = None
         self.peers = {}
         self.failed_until = {}
@@ -102,7 +103,7 @@ class EnginePool:
             raise HTTPException(409)
         self.nonces[nonce] = int(stamp) + 60
         payload = json.loads(raw)
-        if payload.get("depth") not in (self.depth, self.critical_depth):
+        if payload.get("depth") not in self.allowed_depths:
             raise HTTPException(409)
         if payload.get("probe"):
             result = {"ready": True}

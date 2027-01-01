@@ -10,7 +10,7 @@ import shutil
 import time
 from collections import OrderedDict
 from datetime import datetime, timezone
-from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
+from typing import Any, Dict, List, Literal, NamedTuple, Optional, Set, Tuple
 from urllib.parse import urlparse
 
 import chess
@@ -40,6 +40,7 @@ except ImportError:
 
 from openings_book import load_book
 from engine_pool import EnginePool
+from analyst import register_analyst
 
 # ---------------------------------------------------------------------------
 # W Chess — Native Stockfish 19 NNUE Game Review & Branch Eval Server (v2.0)
@@ -109,12 +110,13 @@ CLS_DESC = {
 
 REVIEW_DEPTH = 19
 CRITICAL_DEPTH = 21
+REVIEW_MODES = {"fast": (12, 14), "medium": (16, 18), "deep": (REVIEW_DEPTH, CRITICAL_DEPTH)}
 GRADING_VERSION = 2
 MISTAKE_LOSS = 8.0
 GREAT_GAP = 8.0
 BLUNDER_LOSS = 25.0
 pool = EnginePool(os.getenv("RENDER_EXTERNAL_URL", "") if os.getenv("WCHESS_POOL", "1") == "1" else "",
-                  REVIEW_DEPTH, CRITICAL_DEPTH)
+                  REVIEW_DEPTH, CRITICAL_DEPTH, allowed_depths={d for pair in REVIEW_MODES.values() for d in pair})
 OPENINGS, BOOK_POSITIONS = load_book()
 MAX_BOOK_PLY = max(item[0] for item in BOOK_POSITIONS.values())
 
@@ -575,7 +577,7 @@ def _mongo_upsert_many_sync(items: List[Tuple[str, Dict[str, Any]]]) -> int:
     return len(ops)
 
 
-async def mongo_prefetch_boards(boards: List[chess.Board]) -> int:
+async def mongo_prefetch_boards(boards: List[chess.Board], min_depth=REVIEW_DEPTH) -> int:
     if not mongo_ready or not boards:
         return 0
     keys_set: Set[str] = set()
@@ -583,7 +585,7 @@ async def mongo_prefetch_boards(boards: List[chess.Board]) -> int:
         if can_use_position_cache(bd):
             k = board_epd_key(bd)
             entry = fen_cache.get(k)
-            if not entry or entry.get("depth", 0) < REVIEW_DEPTH or not entry.get("hasMultiPv"):
+            if not entry or entry.get("depth", 0) < min_depth or not entry.get("hasMultiPv"):
                 keys_set.add(k)
     if not keys_set:
         return 0
@@ -1446,6 +1448,7 @@ async def verify_brilliant_candidates(
     evals: List[Dict[str, Any]],
     verify_depth: int = REVIEW_DEPTH,
     ply_offset: int = 0,
+    full_search: bool = False,
 ) -> Set[int]:
     """Verify the sacrifice against the actual acceptance, even if the player declined it."""
     rejected: Set[int] = set()
@@ -1470,7 +1473,7 @@ async def verify_brilliant_candidates(
                 searches += 1
                 accepted = await eval_with_stockfish(
                     sim, depth=verify_depth, multi_pv=1,
-                    time_cap=None if verify_depth >= REVIEW_DEPTH else 0.50,
+                    time_cap=None if full_search or verify_depth >= REVIEW_DEPTH else 0.50,
                 )
         wp = win_prob_white(evals[ply]["whiteCp"], evals[ply]["whiteMate"])
         verified = win_prob_white(accepted["whiteCp"], accepted["whiteMate"])
@@ -1695,6 +1698,7 @@ def build_final_report(
 
 class AnalyzeRequest(BaseModel):
     gameId: str = "custom"
+    mode: Literal["fast", "medium", "deep"] = "deep"
     moves: List[str] = Field(default_factory=list)
     sanMoves: List[str] = Field(default_factory=list)
     startFen: Optional[str] = None
@@ -1733,6 +1737,7 @@ async def health():
         "hashMb": ENGINE_HASH_MB,
         "uptimeSec": int(time.time() - START_TIME),
         "reviewDepth": REVIEW_DEPTH,
+        "reviewModes": REVIEW_MODES,
         "criticalDepth": CRITICAL_DEPTH,
         "gradingVersion": GRADING_VERSION,
         "openingsLoaded": len(OPENINGS),
@@ -2221,7 +2226,8 @@ _live_progress = {}
 
 
 def progress_key(req: AnalyzeRequest):
-    return (req.gameId, req.startFen or chess.STARTING_FEN, tuple(req.moves), REVIEW_DEPTH)
+    # Followers know the game but learn the owner’s mode from the first event.
+    return (req.gameId, req.startFen or chess.STARTING_FEN, tuple(req.moves))
 
 
 async def with_keepalive(source, interval=12):
@@ -2273,8 +2279,21 @@ async def follow_analysis(req: AnalyzeRequest):
 
 @app.post("/analyze")
 async def analyze_game_sse(req: AnalyzeRequest):
+    started = time.monotonic()
+    normal_depth, critical_depth = REVIEW_MODES[req.mode]
     start_fen, boards, parsed_moves, san_moves = replay_game(req)
-    # Legacy clients may still send 14/17. The server selects both search depths.
+
+    def snapshot(ply, ev):
+        pv = (ev.get("pv") or ev.get("bestMove") or "").split()
+        line = pv[:{"fast": 2, "medium": 4, "deep": 7}[req.mode]]
+        return {
+            "ply": ply, "mode": req.mode, "san": san_moves[ply - 1] if ply else "",
+            "mover": "w" if ply and boards[ply - 1].turn else "b",
+            "elapsedMs": int((time.monotonic() - started) * 1000),
+            "eval": {k: ev[k] for k in ("whiteCp", "whiteMate", "depth", "source")},
+            "line": line, "lineSan": pv_uci_to_san(boards[ply], " ".join(line), max_moves=len(line)),
+        }
+
 
     async def event_stream():
         STATS["queueWaiting"] += 1
@@ -2302,10 +2321,10 @@ async def analyze_game_sse(req: AnalyzeRequest):
             )
 
             # Single-query MongoDB batch prefetch into RAM fen_cache (~50-120ms for whole game!)
-            await mongo_prefetch_boards(boards)
+            await mongo_prefetch_boards(boards, normal_depth)
 
             # Only reuse exact results or evaluations at least as deep as the target.
-            async def evaluate(ply, worker, target_depth=REVIEW_DEPTH):
+            async def evaluate(ply, worker, target_depth=normal_depth):
                 nonlocal consecutive_cloud_misses
                 bd = boards[ply]
                 ev = check_terminal_board(bd, depth=target_depth)
@@ -2313,10 +2332,10 @@ async def analyze_game_sse(req: AnalyzeRequest):
                 if ev is None:
                     ev = cache_get(bd, min_depth=target_depth, need_second=True)
 
-                if ev is None and target_depth == REVIEW_DEPTH and piece_count(bd) <= 7 and not bd.castling_rights:
+                if ev is None and target_depth == normal_depth and req.mode != "fast" and piece_count(bd) <= 7 and not bd.castling_rights:
                     ev = await fetch_syzygy_tablebase(bd)
 
-                if (ev is None and target_depth == REVIEW_DEPTH and USE_LICHESS_CLOUD
+                if (ev is None and target_depth == normal_depth and req.mode == "deep" and USE_LICHESS_CLOUD
                         and consecutive_cloud_misses < 3 and ply <= 34):
                     ev = await fetch_lichess_cloud(bd, multi_pv=2)
                     if ev and ev["depth"] < target_depth:
@@ -2345,11 +2364,10 @@ async def analyze_game_sse(req: AnalyzeRequest):
 
                 return ev
 
-            async with pool.distribute(total_positions, http_client, evaluate) as positions:
+            async with pool.distribute(total_positions, http_client, evaluate, depth=normal_depth) as positions:
                 async for ply, ev in positions:
                     evals.append(ev)
                     pct = round(((ply + 1) / total_positions) * 75)
-                    mover = "w" if (ply > 0 and boards[ply - 1].turn == chess.WHITE) else "b"
                     live_cls = classify_move(
                         ply=ply,
                         boards=boards,
@@ -2361,21 +2379,9 @@ async def analyze_game_sse(req: AnalyzeRequest):
                     if ply and is_critical_move(live_cls, evals[ply - 1], ev):
                         critical_plies.append(ply)
                     payload = {
-                        "ply": ply,
-                        "criticalDepth": CRITICAL_DEPTH,
-                        "gradingVersion": GRADING_VERSION,
-                        "total": total_positions - 1,
-                        "pct": pct,
-                        "san": san_moves[ply - 1] if ply > 0 else "",
-                        "mover": mover,
-                        "cls": live_cls,
+                        **snapshot(ply, ev), "criticalDepth": critical_depth, "gradingVersion": GRADING_VERSION,
+                        "total": total_positions - 1, "pct": pct, "cls": live_cls,
                         "opening": live_opening if ply == 0 else "",
-                        "eval": {
-                            "whiteCp": ev["whiteCp"],
-                            "whiteMate": ev["whiteMate"],
-                            "depth": ev["depth"],
-                            "source": ev["source"],
-                        },
                     }
                     event = f"event: progress\ndata: {json.dumps(payload)}\n\n"
                     events.append(event)
@@ -2385,21 +2391,29 @@ async def analyze_game_sse(req: AnalyzeRequest):
             # Compare both sides of each decision at the same minimum depth.
             # Adjacent moves share one board. Reuse exact and already-deep results.
             selected = sorted({i for ply in critical_plies for i in (ply - 1, ply)})
-            pending = [i for i in selected if evals[i]["depth"] < CRITICAL_DEPTH
+            pending = [i for i in selected if evals[i]["depth"] < critical_depth
                        and evals[i]["source"] != "terminal"]
             if pending:
                 async def deepen(index, worker):
-                    return await evaluate(pending[index], worker, CRITICAL_DEPTH)
+                    return await evaluate(pending[index], worker, critical_depth)
 
                 def critical_event(completed):
-                    data = {"depth": CRITICAL_DEPTH, "completed": completed, "total": len(pending),
+                    data = {"depth": critical_depth, "completed": completed, "total": len(pending),
                             "pct": 75 + round(23 * completed / len(pending))}
+                    if completed:
+                        ply = pending[completed - 1]
+                        data.update(snapshot(ply, evals[ply]))
+                        # Replacing one evaluation also changes the next move's baseline.
+                        data["grades"] = {str(i): classify_move(i, boards, parsed_moves, evals,
+                                                              live_opening, live_opening_plies)
+                                          for i in (ply, ply + 1) if 0 < i < total_positions}
+                        data["cls"] = data["grades"].get(str(ply))
                     event = f"event: critical\ndata: {json.dumps(data)}\n\n"
                     events.append(event)
                     return event
 
                 yield critical_event(0)
-                async with pool.distribute(len(pending), http_client, deepen, depth=CRITICAL_DEPTH) as positions:
+                async with pool.distribute(len(pending), http_client, deepen, depth=critical_depth) as positions:
                     async for index, ev in positions:
                         evals[pending[index]] = ev
                         yield critical_event(index + 1)
@@ -2410,7 +2424,7 @@ async def analyze_game_sse(req: AnalyzeRequest):
                 boards=boards,
                 parsed_moves=parsed_moves,
                 evals=evals,
-                verify_depth=CRITICAL_DEPTH,
+                verify_depth=critical_depth, full_search=True,
             )
 
             report = build_final_report(
@@ -2420,12 +2434,14 @@ async def analyze_game_sse(req: AnalyzeRequest):
                 parsed_moves=parsed_moves,
                 san_moves=san_moves,
                 evals=evals,
-                depth=REVIEW_DEPTH,
+                depth=normal_depth,
                 white_rating=req.whiteRating,
                 black_rating=req.blackRating,
                 rejected_brilliant_plies=rejected_brilliants,
             )
-            report["criticalDepth"] = CRITICAL_DEPTH
+            report["mode"] = req.mode
+            report["elapsedMs"] = max(1, int((time.monotonic() - started) * 1000))
+            report["criticalDepth"] = critical_depth
             report["criticalPlies"] = critical_plies
             STATS["totalGamesAnalyzed"] += 1
             yield f"event: done\ndata: {json.dumps({'report': report})}\n\n"
@@ -2445,3 +2461,11 @@ async def analyze_game_sse(req: AnalyzeRequest):
             "X-Accel-Buffering": "no",
         },
     )
+
+
+async def analyze_import(game, mode):
+    return await analyze_game_sse(AnalyzeRequest(mode=mode, moves=game["moves"], startFen=game["startFen"],
+                                                 whiteRating=game["whiteRating"], blackRating=game["blackRating"]))
+
+
+register_analyst(app, _HISTORY_KEY, pool_database, analyze_import, REVIEW_MODES)
