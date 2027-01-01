@@ -39,6 +39,7 @@ except ImportError:
     UpdateOne = None
 
 from openings_book import load_book
+from engine_pool import EnginePool
 
 # ---------------------------------------------------------------------------
 # W Chess — Native Stockfish 19 NNUE Game Review & Branch Eval Server (v2.0)
@@ -107,6 +108,8 @@ CLS_DESC = {
 }
 
 REVIEW_DEPTH = 19
+pool = EnginePool(os.getenv("RENDER_EXTERNAL_URL", "") if os.getenv("WCHESS_POOL", "1") == "1" else "",
+                  REVIEW_DEPTH)
 OPENINGS, BOOK_POSITIONS = load_book()
 MAX_BOOK_PLY = max(item[0] for item in BOOK_POSITIONS.values())
 
@@ -670,6 +673,15 @@ async def ensure_engine() -> chess.engine.UciProtocol:
     return engine_instance
 
 
+def engine_ready():
+    return engine_instance is not None and not engine_instance.returncode.done()
+
+
+async def pool_database():
+    await ensure_archive_connection()
+    return mongo_client[MONGODB_DB] if mongo_ready else None
+
+
 @app.on_event("startup")
 async def on_startup():
     global http_client
@@ -682,13 +694,19 @@ async def on_startup():
             await ensure_engine()
         except Exception as exc:
             print(f"[startup] engine init warning: {exc}")
-    if MONGODB_URI:
+    if MONGODB_URI and pool.url:
+        pool.task = asyncio.create_task(pool.monitor(pool_database, engine_ready))
+    elif MONGODB_URI:
         asyncio.create_task(ensure_archive_connection())
 
 
 @app.on_event("shutdown")
 async def on_shutdown():
     global engine_instance, http_client, mongo_client, mongo_fen_col, mongo_ready
+    if pool.task:
+        pool.task.cancel()
+        await asyncio.gather(pool.task, return_exceptions=True)
+        pool.task = None
     if engine_instance is not None:
         try:
             await engine_instance.quit()
@@ -1778,8 +1796,9 @@ class BotMoveRequest(BaseModel):
 @app.get("/")
 @app.get("/health")
 async def health():
-    ready = engine_instance is not None
+    ready = engine_ready()
     return {
+        "pool": pool.status(ready),
         "status": "ok",
         "engine": engine_name,
         "engineReady": ready,
@@ -2214,6 +2233,36 @@ def replay_game(req: AnalyzeRequest):
     return start_fen, boards, parsed_moves, san_moves
 
 
+@app.post("/internal/review-position", include_in_schema=False)
+async def worker_position(request: Request):
+    async def evaluate(payload):
+        # Reconstruct the complete prefix for repetition and draw history.
+        moves = payload["moves"]
+        if len(moves) > 350:
+            raise HTTPException(400)
+        board = chess.Board(payload["startFen"])
+        for uci in moves:
+            board.push_uci(uci)
+        # Never fan out a worker request recursively.
+        return await eval_with_stockfish(board, depth=REVIEW_DEPTH, multi_pv=2, time_cap=None)
+
+    return await pool.receive(request, evaluate)
+
+
+async def remote_position(url, start_fen, moves, board):
+    result = await pool.rpc(http_client, url, {"startFen": start_fen, "moves": moves}, 90)
+    if (not isinstance(result, dict) or not legal_pv_head(board, result.get("bestMove", ""))
+            or type(result.get("depth")) is not int or result["depth"] < REVIEW_DEPTH
+            or type(result.get("whiteCp")) is not int or "whiteMate" not in result
+            or (board.legal_moves.count() > 1 and result.get("secondCp") is None
+                and result.get("secondMate") is None)):
+        raise ValueError("Invalid or incomplete worker evaluation")
+    result["source"] = "remote"
+    cache_put(board, result, has_multi_pv=True)
+    pool.completed += 1
+    return result
+
+
 # Low-priority, shallow previews never replace a saved Game Review.
 _preview_slots = asyncio.Semaphore(2)
 
@@ -2329,7 +2378,9 @@ async def analyze_game_sse(req: AnalyzeRequest):
             await mongo_prefetch_boards(boards)
 
             # Only reuse exact results or evaluations at least as deep as the target.
-            for ply, bd in enumerate(boards):
+            async def evaluate(ply, worker):
+                nonlocal consecutive_cloud_misses
+                bd = boards[ply]
                 ev = check_terminal_board(bd, depth=target_depth)
 
                 if ev is None:
@@ -2347,6 +2398,8 @@ async def analyze_game_sse(req: AnalyzeRequest):
                     else:
                         consecutive_cloud_misses = 0
 
+                if ev is None and worker:
+                    ev = await remote_position(worker, start_fen, uci_moves_all[:ply], bd)
                 if ev is None:
                     ev = await eval_with_stockfish(
                         bd,
@@ -2355,41 +2408,45 @@ async def analyze_game_sse(req: AnalyzeRequest):
                         time_cap=None,
                         use_cache=True,
                     )
-                if mongo_ready and ev.get("source") in ("cloud", "syzygy", "stockfish") and can_use_position_cache(bd):
+                if mongo_ready and ev.get("source") in ("cloud", "syzygy", "stockfish", "remote") and can_use_position_cache(bd):
                     mongo_dirty_keys.add(board_epd_key(bd))
                     if len(mongo_dirty_keys) >= 12:
                         checkpoint()
 
-                evals.append(ev)
-                pct = round(((ply + 1) / total_positions) * 98)
-                mover = "w" if (ply > 0 and boards[ply - 1].turn == chess.WHITE) else "b"
-                live_cls = classify_move(
-                    ply=ply,
-                    boards=boards,
-                    parsed_moves=parsed_moves,
-                    evals=evals,
-                    opening_name=live_opening,
-                    opening_plies=live_opening_plies,
-                )
-                payload = {
-                    "ply": ply,
-                    "total": total_positions - 1,
-                    "pct": pct,
-                    "san": san_moves[ply - 1] if ply > 0 else "",
-                    "mover": mover,
-                    "cls": live_cls,
-                    "opening": live_opening if ply == 0 else "",
-                    "eval": {
-                        "whiteCp": ev["whiteCp"],
-                        "whiteMate": ev["whiteMate"],
-                        "depth": ev["depth"],
-                        "source": ev["source"],
-                    },
-                }
-                event = f"event: progress\ndata: {json.dumps(payload)}\n\n"
-                events.append(event)
-                yield event
-                await asyncio.sleep(0)
+                return ev
+
+            async with pool.distribute(total_positions, http_client, evaluate) as positions:
+                async for ply, ev in positions:
+                    evals.append(ev)
+                    pct = round(((ply + 1) / total_positions) * 98)
+                    mover = "w" if (ply > 0 and boards[ply - 1].turn == chess.WHITE) else "b"
+                    live_cls = classify_move(
+                        ply=ply,
+                        boards=boards,
+                        parsed_moves=parsed_moves,
+                        evals=evals,
+                        opening_name=live_opening,
+                        opening_plies=live_opening_plies,
+                    )
+                    payload = {
+                        "ply": ply,
+                        "total": total_positions - 1,
+                        "pct": pct,
+                        "san": san_moves[ply - 1] if ply > 0 else "",
+                        "mover": mover,
+                        "cls": live_cls,
+                        "opening": live_opening if ply == 0 else "",
+                        "eval": {
+                            "whiteCp": ev["whiteCp"],
+                            "whiteMate": ev["whiteMate"],
+                            "depth": ev["depth"],
+                            "source": ev["source"],
+                        },
+                    }
+                    event = f"event: progress\ndata: {json.dumps(payload)}\n\n"
+                    events.append(event)
+                    yield event
+                    await asyncio.sleep(0)
 
             # ---------------- GATE 6: PV-Verified Brilliant Acceptance Check ----------------
             rejected_brilliants = await verify_brilliant_candidates(

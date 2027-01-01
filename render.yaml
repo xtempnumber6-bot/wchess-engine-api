@@ -1,0 +1,16 @@
+# Optional additional review service. Existing services can keep using the Dockerfile.
+services:
+  - type: web
+    name: review-worker
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: MONGODB_URI
+        sync: false
+      - key: MONGODB_DB
+        sync: false
+      - key: SF_THREADS
+        value: "1"
+      - key: SF_HASH_MB
+        value: "32"

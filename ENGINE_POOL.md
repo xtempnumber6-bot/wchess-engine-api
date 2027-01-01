@@ -1,0 +1,53 @@
+# Render review workers
+
+A single Docker service works on its own. To share full game reviews, deploy the
+same revision on additional Render web services you control. Use services
+permitted under your hosting plan. Each service must have its own public Render
+URL. Replicas behind a single URL count as one service.
+
+## Connect a service
+
+1. Deploy the primary first. Leave its existing URL and environment settings in place.
+2. In Render, use New → Web Service and select this repository, branch `main`,
+   runtime Docker. The optional `render.yaml` Blueprint creates one new web service.
+   Use the same region as the primary if possible.
+3. Set `MONGODB_URI` in Render and set `MONGODB_DB` to the primary database name
+   (default `wchess_engine`). The database must allow connections from the new service.
+   Use a dedicated MongoDB user with read/write access limited to `engine_nodes`
+   and `fen_cache` for workers. The cache TTL index can be created by the primary.
+   Keep credentials out of Git. Workers do not require the bot token or archive key.
+4. Render supplies `RENDER_EXTERNAL_URL` automatically. Use one Uvicorn process per
+   service. Each service registers on startup and refreshes its heartbeat every
+   25 seconds. No external keep-alive requests run in the background.
+5. Check `/health` for `engineReady`, `mongoReady` and `pool.registered`. Allow a
+   heartbeat cycle, then run `/status` in the bot while the primary is up. Confirm
+   the new count before testing an outage. This also saves backup addresses for
+   new devices. The Mini App refreshes the list on analysis requests.
+6. Run a new game review. `pool.remotePositions` on the coordinator counts
+   completed remote evaluations. A fully cached review may need no workers.
+
+## Availability
+
+The database is the trust boundary. All members with access to the pool collection
+can sign worker requests. Do not enroll untrusted services. The registry signing key
+is created once within MongoDB. Only signed requests and replies are accepted on
+the internal evaluation route. Peer URLs must be HTTPS Render origins.
+
+The coordinator checks terminal positions, cache, tablebase and cloud results
+before dispatching searches. Each search uses the original starting position and
+move prefix. Only the coordinator combines ordered results and grades the game.
+A failed worker drops out of the current job and its unfinished position is
+requeued. The health count uses heartbeats from the last 75 seconds. The bot's
+status command probes the saved services directly. Sleeping services may need a
+cold start. Recently seen addresses are remembered for up to a day for wake-up.
+
+If the coordinator disconnects, the Mini App retries the same review against a
+previously discovered backup. It can reuse saved evaluations. Work since the last
+checkpoint may repeat. Each host is tried once. The app needs at least one reachable
+engine and the initial backup list must have been saved before the outage. The
+failover paths cover reviews, variation evaluations and post-game quick scans.
+Archive, groups and puzzle operations remain on their original trusted service.
+
+Set `WCHESS_POOL=0` to disable membership. Remove decommissioned services from
+`engine_nodes` by URL after shutdown and refresh the primary and bot directory
+before releasing a hostname. Never delete the signing key while nodes are running.
