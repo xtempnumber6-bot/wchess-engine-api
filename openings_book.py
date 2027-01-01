@@ -1,21 +1,135 @@
+"""Offline opening index. Regenerate with python openings_book.py [directory of a.tsv..e.tsv].
+
+Source: https://github.com/lichess-org/chess-openings (CC0, ECO A00-E99).
+Also includes the existing local repertoire and common system continuations.
+No network access or PGN conversion is needed at server startup.
 """
-Extra opening book for W Chess (main server file ke saath rakhein).
-
-1. EXTRA_OPENINGS  : offline lines (UCI), har move legality-checked.
-2. Lichess loader  : lichess-org/chess-openings (CC0, ~3,500 named lines,
-                     ECO A00-E99) background mein load karke list mein jodta hai.
-
-Env vars:
-  LOAD_LICHESS_OPENINGS=0  -> sirf offline lines use karein
-  OPENINGS_DIR=/path       -> a.tsv..e.tsv local folder se padhein (no download)
-"""
-
-import asyncio
-import os
-from typing import List, Optional, Tuple
+import csv
+import gzip
+import io
+import json
+from pathlib import Path
+import sys
+from typing import List, Tuple
 
 import chess
 import httpx
+
+REVISION = "468fab651fdf9d85683f1536b60a90c069b45c32"
+BOOK_FILE = Path(__file__).with_name("openings.json.gz")
+
+# Comprehensive ECO Opening Book (longest UCI prefix match)
+BASE_OPENINGS: List[Tuple[str, str]] = [
+    # 1. e4 e5
+    ("e2e4 e7e5 g1f3 b8c6 f1b5 a7a6 b5a4 g8f6 e1g1 f8e7", "Ruy Lopez: Closed"),
+    ("e2e4 e7e5 g1f3 b8c6 f1b5 a7a6 b5a4 g8f6 e1g1 f6e4", "Ruy Lopez: Open"),
+    ("e2e4 e7e5 g1f3 b8c6 f1b5 a7a6 b5c6", "Ruy Lopez: Exchange Variation"),
+    ("e2e4 e7e5 g1f3 b8c6 f1b5 a7a6", "Ruy Lopez: Morphy Defense"),
+    ("e2e4 e7e5 g1f3 b8c6 f1b5 g8f6", "Ruy Lopez: Berlin Defense"),
+    ("e2e4 e7e5 g1f3 b8c6 f1b5 f7f5", "Ruy Lopez: Schliemann Defense"),
+    ("e2e4 e7e5 g1f3 b8c6 f1b5 f8c5", "Ruy Lopez: Classical Defense"),
+    ("e2e4 e7e5 g1f3 b8c6 f1b5 d7d6", "Ruy Lopez: Steinitz Defense"),
+    ("e2e4 e7e5 g1f3 b8c6 f1b5", "Ruy Lopez"),
+    ("e2e4 e7e5 g1f3 b8c6 f1c4 f8c5 b2b4", "Evans Gambit"),
+    ("e2e4 e7e5 g1f3 b8c6 f1c4 f8c5 c2c3", "Italian Game: Giuoco Piano"),
+    ("e2e4 e7e5 g1f3 b8c6 f1c4 f8c5 d2d3", "Italian Game: Giuoco Pianissimo"),
+    ("e2e4 e7e5 g1f3 b8c6 f1c4 f8c5", "Italian Game: Giuoco Piano"),
+    ("e2e4 e7e5 g1f3 b8c6 f1c4 g8f6 f3g5 d7d5 e4d5 c6a5", "Two Knights Defense: Polerio"),
+    ("e2e4 e7e5 g1f3 b8c6 f1c4 g8f6 f3g5 d7d5 e4d5 f6d5 g5f7", "Fried Liver Attack"),
+    ("e2e4 e7e5 g1f3 b8c6 f1c4 g8f6 f3g5", "Two Knights Defense: Knight Attack"),
+    ("e2e4 e7e5 g1f3 b8c6 f1c4 g8f6", "Italian Game: Two Knights Defense"),
+    ("e2e4 e7e5 g1f3 b8c6 f1c4", "Italian Game"),
+    ("e2e4 e7e5 g1f3 b8c6 d2d4 e5d4 f3d4 g8f6", "Scotch Game: Schmidt Variation"),
+    ("e2e4 e7e5 g1f3 b8c6 d2d4 e5d4 f3d4 f8c5", "Scotch Game: Classical"),
+    ("e2e4 e7e5 g1f3 b8c6 d2d4 e5d4 f1c4", "Scotch Gambit"),
+    ("e2e4 e7e5 g1f3 b8c6 d2d4", "Scotch Game"),
+    ("e2e4 e7e5 g1f3 b8c6 b1c3 g8f6", "Four Knights Game"),
+    ("e2e4 e7e5 g1f3 b8c6 b1c3", "Three Knights Opening"),
+    ("e2e4 e7e5 g1f3 g8f6 f3e5 b8c6", "Stafford Gambit"),
+    ("e2e4 e7e5 g1f3 g8f6", "Petrov's Defense"),
+    ("e2e4 e7e5 g1f3 d7d6", "Philidor Defense"),
+    ("e2e4 e7e5 f2f4 e5f4", "King's Gambit Accepted"),
+    ("e2e4 e7e5 f2f4 d7d5", "King's Gambit Declined: Falkbeer"),
+    ("e2e4 e7e5 f2f4 f8c5", "King's Gambit Declined: Classical"),
+    ("e2e4 e7e5 f2f4", "King's Gambit"),
+    ("e2e4 e7e5 b1c3 g8f6 f2f4", "Vienna Gambit"),
+    ("e2e4 e7e5 b1c3", "Vienna Game"),
+    ("e2e4 e7e5 f1c4", "Bishop's Opening"),
+    ("e2e4 e7e5 d2d4 e5d4 c2c3", "Danish Gambit"),
+    ("e2e4 e7e5 d2d4", "Center Game"),
+    # 1. e4 c5 (Sicilian)
+    ("e2e4 c7c5 g1f3 d7d6 d2d4 c5d4 f3d4 g8f6 b1c3 a7a6", "Sicilian Defense: Najdorf"),
+    ("e2e4 c7c5 g1f3 d7d6 d2d4 c5d4 f3d4 g8f6 b1c3 g7g6", "Sicilian Defense: Dragon"),
+    ("e2e4 c7c5 g1f3 d7d6 d2d4 c5d4 f3d4 g8f6 b1c3 b8c6", "Sicilian Defense: Classical"),
+    ("e2e4 c7c5 g1f3 b8c6 d2d4 c5d4 f3d4 g8f6 b1c3 e7e5", "Sicilian Defense: Sveshnikov"),
+    ("e2e4 c7c5 g1f3 b8c6 d2d4 c5d4 f3d4 g7g6", "Sicilian Defense: Accelerated Dragon"),
+    ("e2e4 c7c5 g1f3 e7e6 d2d4 c5d4 f3d4 a7a6", "Sicilian Defense: Kan"),
+    ("e2e4 c7c5 g1f3 e7e6 d2d4 c5d4 f3d4 b8c6", "Sicilian Defense: Taimanov"),
+    ("e2e4 c7c5 g1f3 d7d6 f1b5", "Sicilian Defense: Moscow Variation"),
+    ("e2e4 c7c5 g1f3 b8c6 f1b5", "Sicilian Defense: Rossolimo"),
+    ("e2e4 c7c5 c2c3", "Sicilian Defense: Alapin"),
+    ("e2e4 c7c5 d2d4 c5d4 c2c3", "Smith-Morra Gambit"),
+    ("e2e4 c7c5 b1c3", "Sicilian Defense: Closed"),
+    ("e2e4 c7c5 f2f4", "Sicilian Defense: Grand Prix Attack"),
+    ("e2e4 c7c5 g1f3", "Sicilian Defense: Open"),
+    ("e2e4 c7c5", "Sicilian Defense"),
+    # 1. e4 other responses
+    ("e2e4 e7e6 d2d4 d7d5 b1c3 f8b4", "French Defense: Winawer"),
+    ("e2e4 e7e6 d2d4 d7d5 b1c3 g8f6", "French Defense: Classical"),
+    ("e2e4 e7e6 d2d4 d7d5 b1d2", "French Defense: Tarrasch"),
+    ("e2e4 e7e6 d2d4 d7d5 e4e5", "French Defense: Advance"),
+    ("e2e4 e7e6 d2d4 d7d5 e4d5", "French Defense: Exchange"),
+    ("e2e4 e7e6", "French Defense"),
+    ("e2e4 c7c6 d2d4 d7d5 e4e5", "Caro-Kann Defense: Advance"),
+    ("e2e4 c7c6 d2d4 d7d5 e4d5 c6d5", "Caro-Kann Defense: Exchange"),
+    ("e2e4 c7c6 d2d4 d7d5 b1c3 d5e4 c3e4 c8f5", "Caro-Kann Defense: Classical"),
+    ("e2e4 c7c6 d2d4 d7d5 b1c3 d5e4 c3e4 g8f6", "Caro-Kann Defense: Tartakower"),
+    ("e2e4 c7c6 d2d4 d7d5", "Caro-Kann Defense"),
+    ("e2e4 c7c6", "Caro-Kann Defense"),
+    ("e2e4 d7d5 e4d5 d8d5", "Scandinavian Defense: Main Line"),
+    ("e2e4 d7d5 e4d5 g8f6", "Scandinavian Defense: Modern"),
+    ("e2e4 d7d5", "Scandinavian Defense"),
+    ("e2e4 d7d6 d2d4 g8f6 b1c3 g7g6", "Pirc Defense"),
+    ("e2e4 d7d6", "Pirc Defense"),
+    ("e2e4 g7g6", "Modern Defense"),
+    ("e2e4 g8f6", "Alekhine's Defense"),
+    # 1. d4 d5
+    ("d2d4 d7d5 c2c4 e7e6 b1c3 g8f6 c1g5", "Queen's Gambit Declined: Main Line"),
+    ("d2d4 d7d5 c2c4 e7e6", "Queen's Gambit Declined"),
+    ("d2d4 d7d5 c2c4 d5c4", "Queen's Gambit Accepted"),
+    ("d2d4 d7d5 c2c4 c7c6 g1f3 g8f6 b1c3 e7e6", "Semi-Slav Defense"),
+    ("d2d4 d7d5 c2c4 c7c6", "Slav Defense"),
+    ("d2d4 d7d5 c2c4", "Queen's Gambit"),
+    ("d2d4 d7d5 c1f4", "London System"),
+    ("d2d4 d7d5 b1c3 g8f6 c1f4", "Jobava London System"),
+    ("d2d4 d7d5 g1f3 g8f6 c1f4", "London System"),
+    ("d2d4 d7d5 e2e3", "Colle System"),
+    # 1. d4 Nf6 & other
+    ("d2d4 g8f6 c2c4 g7g6 b1c3 f8g7 e2e4 d7d6", "King's Indian Defense"),
+    ("d2d4 g8f6 c2c4 g7g6 b1c3 d7d5", "Grünfeld Defense"),
+    ("d2d4 g8f6 c2c4 e7e6 b1c3 f8b4", "Nimzo-Indian Defense"),
+    ("d2d4 g8f6 c2c4 e7e6 g1f3 b7b6", "Queen's Indian Defense"),
+    ("d2d4 g8f6 c2c4 e7e6 g2g3", "Catalan Opening"),
+    ("d2d4 g8f6 c2c4 c7c5 d4d5 b7b5", "Benko Gambit"),
+    ("d2d4 g8f6 c2c4 c7c5 d4d5", "Benoni Defense"),
+    ("d2d4 g8f6 c2c4 e7e5", "Budapest Gambit"),
+    ("d2d4 g8f6 c1f4", "London System"),
+    ("d2d4 g8f6 c1g5", "Trompowsky Attack"),
+    ("d2d4 g8f6", "Indian Defense"),
+    ("d2d4 f7f5", "Dutch Defense"),
+    ("d2d4 e7e5", "Englund Gambit"),
+    # Flank openings
+    ("c2c4 e7e5", "English Opening: Reversed Sicilian"),
+    ("c2c4 c7c5", "English Opening: Symmetrical"),
+    ("c2c4", "English Opening"),
+    ("g1f3 d7d5 c2c4", "Réti Opening"),
+    ("g1f3", "Réti Opening"),
+    ("f2f4", "Bird's Opening"),
+    ("b2b3", "Nimzo-Larsen Attack"),
+    ("g2g3", "King's Fianchetto Opening"),
+    ("e2e4 e7e5", "King's Pawn Game"),
+    ("d2d4 d7d5", "Queen's Pawn Game"),
+]
 
 EXTRA_OPENINGS: List[Tuple[str, str]] = [
     # A00: Irregular / flank first moves
@@ -569,60 +683,73 @@ EXTRA_OPENINGS: List[Tuple[str, str]] = [
     ("d2d4 g8f6 c2c4 g7g6 b1c3 f8g7 e2e4 d7d6 g1f3 e8g8 f1e2 e7e5 e1g1 b8c6 d4d5 c6e7 b2b4", "King's Indian Defense: Bayonet Attack"),
 ]
 
-LICHESS_TSV_URL = "https://raw.githubusercontent.com/lichess-org/chess-openings/master/{vol}.tsv"
-OPENINGS_DIR = os.environ.get("OPENINGS_DIR", "")
-LOAD_LICHESS = os.environ.get("LOAD_LICHESS_OPENINGS", "1") == "1"
-
-_loader_task: Optional[asyncio.Task] = None
-
-
-def _pgn_to_uci(pgn: str) -> str:
-    """'1. e4 e5 2. Nf3' -> 'e2e4 e7e5 g1f3'"""
-    board = chess.Board()
-    return " ".join(board.push_san(tok).uci() for tok in pgn.split() if not tok.endswith("."))
-
-
-async def _read_volume(vol: str, client: httpx.AsyncClient) -> str:
-    if OPENINGS_DIR:
-        path = os.path.join(OPENINGS_DIR, f"{vol}.tsv")
-        if os.path.exists(path):
-            with open(path, encoding="utf-8") as fh:
-                return fh.read()
-    resp = await client.get(LICHESS_TSV_URL.format(vol=vol))
-    resp.raise_for_status()
-    return resp.text
+# Standard development paths that also occur through multiple move orders.
+# Use descriptive names for the setup, without assigning a new ECO code.
+SYSTEM_LINES = [
+    ("1. e4 c5 2. Nf3 Nc6 3. d3", "Sicilian Defense: Old Sicilian, 3.d3"),
+    ("1. e4 c5 2. Nf3 e6 3. d3", "Sicilian Defense: 2...e6, 3.d3"),
+    ("1. e4 c5 2. Nf3 d6 3. d3", "Sicilian Defense: 2...d6, 3.d3"),
+    ("1. e4 c5 2. Nf3 Nc6 3. d3 e6", "Sicilian Defense: 3.d3 e6"),
+    ("1. e4 c5 2. Nf3 Nc6 3. d3 g6 4. g3 Bg7 5. Bg2 d6 6. O-O", "King's Indian Attack: Sicilian Setup"),
+    ("1. e4 c5 2. Nf3 e6 3. d3 Nc6 4. g3 d5 5. Nbd2 Nf6 6. Bg2 Be7 7. O-O O-O", "King's Indian Attack: Sicilian Setup"),
+    ("1. e4 c5 2. Nf3 Nc6 3. d3 Nf6 4. g3 d5 5. Nbd2 e5 6. Bg2", "King's Indian Attack: Sicilian Setup"),
+    ("1. e4 c5 2. Nf3 d6 3. d3 Nf6 4. g3 g6 5. Bg2 Bg7 6. O-O O-O", "King's Indian Attack: Sicilian Setup"),
+    ("1. e4 e6 2. d3 d5 3. Nd2 Nf6 4. Ngf3 c5 5. g3 Nc6 6. Bg2 Be7 7. O-O O-O", "King's Indian Attack: French Setup"),
+    ("1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5 4. d3 Nf6 5. O-O d6 6. c3 a6 7. Bb3 Ba7 8. Re1 O-O", "Italian Game: Giuoco Pianissimo"),
+    ("1. d4 d5 2. Bf4 Nf6 3. e3 c5 4. c3 Nc6 5. Nd2 e6 6. Ngf3 Bd6", "London System"),
+    ("1. d4 Nf6 2. Nf3 g6 3. Bf4 Bg7 4. e3 O-O 5. Be2 d6 6. O-O", "London System: King's Indian Setup"),
+]
 
 
-async def load_lichess_openings(openings: List[Tuple[str, str]]) -> int:
-    """Append every Lichess line not already present. Existing names keep priority."""
-    known = {moves for moves, _ in openings}
-    added = 0
-    async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
-        for vol in "abcde":
-            try:
-                text = await _read_volume(vol, client)
-            except Exception as exc:
-                print(f"[openings] {vol}.tsv load failed: {exc}")
+def load_book():
+    lines, positions = json.loads(gzip.decompress(BOOK_FILE.read_bytes()))
+    # Preserve the original order of candidate moves for human-style bots.
+    repertoire = dict(BASE_OPENINGS + EXTRA_OPENINGS)
+    repertoire.update(lines)
+    return list(repertoire.items()), positions
+
+
+def build_book(directory=None):
+    lines, positions = {}, {}
+
+    def add(text, name, san=True):
+        board = chess.Board()
+        path = []
+        for token in text.split():
+            if token.endswith("."):
                 continue
-            for i, line in enumerate(text.splitlines()):
-                parts = line.split("\t")  # eco, name, pgn
-                if len(parts) < 3 or parts[0] == "eco":
-                    continue
-                try:
-                    moves = _pgn_to_uci(parts[2])
-                except ValueError:
-                    continue
-                if moves and moves not in known:
-                    openings.append((moves, parts[1]))
-                    known.add(moves)
-                    added += 1
-                if i % 20 == 19:
-                    await asyncio.sleep(0.05)  # 0.1 CPU par server responsive rahe
-    print(f"[openings] Lichess lines added: {added}, total: {len(openings)}")
-    return added
+            if san:
+                board.push_san(token)
+            else:
+                board.push_uci(token)
+            path.append(board.epd())
+        uci = " ".join(move.uci() for move in board.move_stack)
+        lines.setdefault(uci, name)
+        # Index all intermediate theory positions, not only the named endpoint.
+        for ply, key in enumerate(path, 1):
+            record = positions.setdefault(key, [ply, ""])
+            record[0] = min(record[0], ply)
+            if ply == len(path) and not record[1]:
+                record[1] = name
+
+    for vol in "abcde":
+        if directory:
+            data = (Path(directory) / f"{vol}.tsv").read_text(encoding="utf8")
+        else:
+            url = f"https://raw.githubusercontent.com/lichess-org/chess-openings/{REVISION}/{vol}.tsv"
+            data = httpx.get(url, timeout=30).raise_for_status().text
+        for row in csv.DictReader(io.StringIO(data), delimiter="\t"):
+            add(row["pgn"], row["name"])
+    for text, name in BASE_OPENINGS + EXTRA_OPENINGS:
+        add(text, name, san=False)
+    for text, name in SYSTEM_LINES:
+        add(text, name)
+    if len(lines) < 3800:
+        raise ValueError("Incomplete opening data")
+    raw = json.dumps([list(lines.items()), positions], ensure_ascii=False, separators=(",", ":"))
+    BOOK_FILE.write_bytes(gzip.compress(raw.encode(), mtime=0))
+    print(f"{len(lines)} opening lines, {len(positions)} positions")
 
 
-def start_lichess_loader(openings: List[Tuple[str, str]]) -> None:
-    global _loader_task
-    if LOAD_LICHESS and _loader_task is None:
-        _loader_task = asyncio.create_task(load_lichess_openings(openings))
+if __name__ == "__main__":
+    build_book(sys.argv[1] if len(sys.argv) > 1 else None)

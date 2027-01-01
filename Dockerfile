@@ -33,7 +33,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app.py .
-COPY openings_book.py .
+COPY openings_book.py openings.json.gz ./
 COPY groups.py .
 COPY puzzles.py tactics.zip ./
 
