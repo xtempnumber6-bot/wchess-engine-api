@@ -26,6 +26,21 @@ URL. Replicas behind a single URL count as one service.
 6. Run a new game review. `pool.remotePositions` on the coordinator counts
    completed remote evaluations. A fully cached review may need no workers.
 
+## Review depth
+
+Check `/health` for `reviewDepth: 19` and `criticalDepth: 21`. Each full review
+starts at D19. The first pass flags provisional Mistake, Blunder, Miss, Great
+and Brilliant moves, changes in forced mate, and win probability swings of at
+least 10 percentage points. The second pass checks the positions before and
+after each flagged move at D21. Shared positions are checked once. Exact endings
+and sufficiently deep cached results are reused. Live bot moves retain priority.
+
+During the second pass, SSE `critical` events count completed positions. Use the
+final `done` report for grades and accuracy. Its `depth` remains 19, `criticalPlies`
+lists the flagged moves starting at 1, and `evals` contains the actual depth for
+each board starting at 0. An empty list means the first pass found no critical
+moves. Older D19 workers can still help with the first pass during deployment.
+
 ## Availability
 
 The database is the trust boundary. All members with access to the pool collection

@@ -20,6 +20,22 @@ def evaluation(cp, best, depth=19):
 
 
 class ReviewTest(unittest.TestCase):
+    def test_critical_moves_and_mate_transitions(self):
+        before = evaluation(0, "e2e4")
+        after = evaluation(30, "e7e5")
+        for grade in ("mistake", "blunder", "miss", "great", "brilliant"):
+            self.assertTrue(app.is_critical_move(grade, before, after))
+        for grade in ("book", "best", "excellent", "good", "inaccuracy"):
+            self.assertFalse(app.is_critical_move(grade, before, after))
+        for sign in (1, -1):
+            swing = evaluation(sign * 150, "e7e5")
+            self.assertTrue(app.is_critical_move("best", before, swing))
+            mate = dict(after, whiteCp=sign*9999, whiteMate=sign*4)
+            winning = dict(after, whiteCp=sign*1100)
+            self.assertTrue(app.is_critical_move("best", winning, mate))
+            self.assertTrue(app.is_critical_move("excellent", mate, winning))
+            self.assertFalse(app.is_critical_move("best", mate, dict(mate, whiteMate=sign*3)))
+
     def test_sicilian_book_boundary(self):
         line = moves("e4 c5 Nf3 Nc6 d3 e6 Be3 b6 c4 g6")
         name, plies = app.detect_opening(line)
@@ -87,7 +103,53 @@ class StreamTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("event: done", events[-1])
         r = json.loads(events[-1].split("data: ")[1])["report"]
         self.assertEqual((r["depth"], [e["depth"] for e in r["evals"]]), (19, [19]*5))
+        self.assertEqual((r["criticalDepth"], r["criticalPlies"]), (21, []))
         self.assertNotIn(app.progress_key(req), app._live_progress)
+
+    async def test_critical_recheck_merges_neighbors_and_regrades_both_sides(self):
+        req = app.AnalyzeRequest(gameId="match", moves=moves("e4 e5 Nf3 Nc6"))
+        searches = []
+
+        async def search(board, **kwargs):
+            ply, depth = len(board.move_stack), kwargs["depth"]
+            searches.append((ply, depth))
+            self.assertIsNone(kwargs["time_cap"])
+            self.assertEqual(kwargs["multi_pv"], 2)
+            # The first two moves look bad at D19 but are book moves at D21.
+            cp = -210 if ply == 1 and depth == 19 else 0
+            best = ["d2d4", "c7c5", "g1f3", "b8c6", "f1b5"][ply]
+            return evaluation(cp, best, depth)
+
+        with patch.object(app, "USE_LICHESS_CLOUD", False), patch.object(app, "mongo_ready", False), \
+                patch.object(app, "eval_with_stockfish", side_effect=search), \
+                patch.object(app, "verify_brilliant_candidates", return_value=set()) as verify:
+            stream = await app.analyze_game_sse(req)
+            events = [e async for e in stream.body_iterator]
+        self.assertEqual(searches, [(i, 19) for i in range(5)] + [(i, 21) for i in range(3)])
+        self.assertEqual(verify.await_args.kwargs["verify_depth"], 21)
+        data = [json.loads(e.split("data: ")[1]) for e in events]
+        self.assertEqual([d["completed"] for d in data if "completed" in d], [0, 1, 2, 3])
+        self.assertEqual([d["pct"] for d in data[:-1]], sorted(d["pct"] for d in data[:-1]))
+        report = data[-1]["report"]
+        self.assertEqual(report["criticalPlies"], [1, 2])
+        self.assertEqual([e["depth"] for e in report["evals"]], [21,21,21,19,19])
+        self.assertEqual([m["cls"] for m in report["moveDetails"]], ["book"]*4)
+        self.assertEqual(report["counts"]["w"]["blunder"], 0)
+        self.assertEqual(report["counts"]["b"]["book"], 2)
+
+    async def test_cached_deep_mate_and_terminal_need_no_search(self):
+        req = app.AnalyzeRequest(moves=moves("f3 e5 g4 Qh4#"))
+        _, boards, played, _ = app.replay_game(req)
+        for i, move in enumerate(played):
+            app.cache_put(boards[i], evaluation(0, move.uci(), 21 if i == 3 else 19), True)
+        with patch.object(app, "mongo_ready", False), patch.object(app, "eval_with_stockfish") as search:
+            stream = await app.analyze_game_sse(req)
+            events = [e async for e in stream.body_iterator]
+        search.assert_not_awaited()
+        r = json.loads(events[-1].split("data: ")[1])["report"]
+        self.assertEqual(r["criticalPlies"], [4])
+        self.assertTrue(r["evals"][4]["terminal"])
+        self.assertFalse(any("event: critical" in e for e in events))
 
     async def test_live_bot_interrupts_and_review_resumes(self):
         start = asyncio.Event()

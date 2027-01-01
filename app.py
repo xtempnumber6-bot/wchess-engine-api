@@ -44,7 +44,7 @@ from engine_pool import EnginePool
 # ---------------------------------------------------------------------------
 # W Chess — Native Stockfish 19 NNUE Game Review & Branch Eval Server (v2.0)
 # Designed for Render Free Tier (512 MB RAM, 0.1 CPU):
-#   - Full D19 MultiPV reviews, interruptible for live bot play
+#   - D19 MultiPV reviews with D21 critical positions, interruptible for live bot play
 #   - In-Memory LRU FEN Transposition Cache (zero external deps, ~2-4 MB RAM)
 #   - 7-Piece Syzygy Endgame Tablebase API (tablebase.lichess.ovh) + fallback
 #   - Lichess Cloud Eval Hybrid + offline ECO opening index with transpositions
@@ -108,8 +108,9 @@ CLS_DESC = {
 }
 
 REVIEW_DEPTH = 19
+CRITICAL_DEPTH = 21
 pool = EnginePool(os.getenv("RENDER_EXTERNAL_URL", "") if os.getenv("WCHESS_POOL", "1") == "1" else "",
-                  REVIEW_DEPTH)
+                  REVIEW_DEPTH, CRITICAL_DEPTH)
 OPENINGS, BOOK_POSITIONS = load_book()
 MAX_BOOK_PLY = max(item[0] for item in BOOK_POSITIONS.values())
 
@@ -553,25 +554,15 @@ def _mongo_upsert_many_sync(items: List[Tuple[str, Dict[str, Any]]]) -> int:
     now_dt = datetime.now(timezone.utc)
     ops = []
     for key, ev in items:
-        ops.append(
-            UpdateOne(
-                {"_id": key},
-                {
-                    "$set": {
-                        "whiteCp": ev["whiteCp"],
-                        "whiteMate": ev["whiteMate"],
-                        "bestMove": ev.get("bestMove", ""),
-                        "pv": ev.get("pv", ""),
-                        "secondCp": ev.get("secondCp"),
-                        "secondMate": ev.get("secondMate"),
-                        "depth": ev.get("depth", 0),
-                        "hasMultiPv": bool(ev.get("hasMultiPv", False)),
-                        "updatedAt": now_dt,
-                    }
-                },
-                upsert=True,
-            )
-        )
+        # A late D19 checkpoint from this or another service must never
+        # replace a D21 evaluation. Compare atomically on the MongoDB server.
+        fields = {name: ev.get(name) for name in (
+            "whiteCp", "whiteMate", "bestMove", "pv", "secondCp", "secondMate", "depth", "hasMultiPv"
+        )}
+        fields["updatedAt"] = now_dt
+        deeper = {"$gt": [{"$ifNull": ["$depth", 0]}, fields["depth"]]}
+        update = {k: {"$cond": [deeper, "$" + k, {"$literal": value}]} for k, value in fields.items()}
+        ops.append(UpdateOne({"_id": key}, [{"$set": update}], upsert=True))
     if not ops:
         return 0
     mongo_fen_col.bulk_write(ops, ordered=False)
@@ -1467,6 +1458,26 @@ def classify_move(
     return "inaccuracy"
 
 
+def is_critical_move(grade: str, before: Dict[str, Any], after: Dict[str, Any]) -> bool:
+    """Select turning points once, using the first pass for both colors."""
+    if grade in ("mistake", "blunder", "miss", "great", "brilliant"):
+        return True
+    # A mate appearing, disappearing or switching sides matters even when the
+    # win probability is already saturated. Ignore the usual mate countdown.
+    def mate_side(ev):
+        if ev.get("whiteMate") is None:
+            return 0
+        return 1 if ev["whiteCp"] >= 0 else -1
+
+    if mate_side(before) != mate_side(after):
+        return True
+    # Recheck conflicting independent searches even if the played move was
+    # first choice (and therefore assigned zero loss during initial grading).
+    swing = win_prob_white(before["whiteCp"], before["whiteMate"]) - win_prob_white(
+        after["whiteCp"], after["whiteMate"])
+    return abs(swing) >= 10
+
+
 async def verify_brilliant_candidates(
     boards: List[chess.Board],
     parsed_moves: List[chess.Move],
@@ -1731,6 +1742,7 @@ def build_final_report(
             "bestMoveSan": uci_to_san(boards[idx], ev.get("bestMove", "")) if ev.get("bestMove") else "",
             "pv": pv_san_list[idx] or ev.get("pv", ""),
             "depth": ev.get("depth", depth),
+            **({"terminal": True} if ev.get("source") == "terminal" else {}),
         }
         for idx, ev in enumerate(evals)
     ]
@@ -1809,6 +1821,7 @@ async def health():
         "hashMb": ENGINE_HASH_MB,
         "uptimeSec": int(time.time() - START_TIME),
         "reviewDepth": REVIEW_DEPTH,
+        "criticalDepth": CRITICAL_DEPTH,
         "openingsLoaded": len(OPENINGS),
         "openingPositions": len(BOOK_POSITIONS),
         "cacheSize": len(fen_cache),
@@ -2244,15 +2257,16 @@ async def worker_position(request: Request):
         for uci in moves:
             board.push_uci(uci)
         # Never fan out a worker request recursively.
-        return await eval_with_stockfish(board, depth=REVIEW_DEPTH, multi_pv=2, time_cap=None)
+        return await eval_with_stockfish(board, depth=payload["depth"], multi_pv=2, time_cap=None)
 
     return await pool.receive(request, evaluate)
 
 
-async def remote_position(url, start_fen, moves, board):
-    result = await pool.rpc(http_client, url, {"startFen": start_fen, "moves": moves}, 90)
+async def remote_position(url, start_fen, moves, board, depth):
+    result = await pool.rpc(http_client, url, {"startFen": start_fen, "moves": moves, "depth": depth},
+                            180 if depth == CRITICAL_DEPTH else 90)
     if (not isinstance(result, dict) or not legal_pv_head(board, result.get("bestMove", ""))
-            or type(result.get("depth")) is not int or result["depth"] < REVIEW_DEPTH
+            or type(result.get("depth")) is not int or result["depth"] < depth
             or type(result.get("whiteCp")) is not int or "whiteMate" not in result
             or (board.legal_moves.count() > 1 and result.get("secondCp") is None
                 and result.get("secondMate") is None)):
@@ -2347,8 +2361,7 @@ async def follow_analysis(req: AnalyzeRequest):
 @app.post("/analyze")
 async def analyze_game_sse(req: AnalyzeRequest):
     start_fen, boards, parsed_moves, san_moves = replay_game(req)
-    # Legacy clients may still send 14/17. All full reviews use the same target.
-    target_depth = REVIEW_DEPTH
+    # Legacy clients may still send 14/17. The server selects both search depths.
 
     async def event_stream():
         STATS["queueWaiting"] += 1
@@ -2368,6 +2381,7 @@ async def analyze_game_sse(req: AnalyzeRequest):
         try:
             total_positions = len(boards)
             evals: List[Dict[str, Any]] = []
+            critical_plies = []
             consecutive_cloud_misses = 0
             uci_moves_all = [m.uci() for m in parsed_moves]
             live_opening, live_opening_plies = (
@@ -2378,7 +2392,7 @@ async def analyze_game_sse(req: AnalyzeRequest):
             await mongo_prefetch_boards(boards)
 
             # Only reuse exact results or evaluations at least as deep as the target.
-            async def evaluate(ply, worker):
+            async def evaluate(ply, worker, target_depth=REVIEW_DEPTH):
                 nonlocal consecutive_cloud_misses
                 bd = boards[ply]
                 ev = check_terminal_board(bd, depth=target_depth)
@@ -2386,10 +2400,11 @@ async def analyze_game_sse(req: AnalyzeRequest):
                 if ev is None:
                     ev = cache_get(bd, min_depth=target_depth, need_second=True)
 
-                if ev is None and piece_count(bd) <= 7 and not bd.castling_rights:
+                if ev is None and target_depth == REVIEW_DEPTH and piece_count(bd) <= 7 and not bd.castling_rights:
                     ev = await fetch_syzygy_tablebase(bd)
 
-                if ev is None and USE_LICHESS_CLOUD and consecutive_cloud_misses < 3 and ply <= 34:
+                if (ev is None and target_depth == REVIEW_DEPTH and USE_LICHESS_CLOUD
+                        and consecutive_cloud_misses < 3 and ply <= 34):
                     ev = await fetch_lichess_cloud(bd, multi_pv=2)
                     if ev and ev["depth"] < target_depth:
                         ev = None
@@ -2399,7 +2414,7 @@ async def analyze_game_sse(req: AnalyzeRequest):
                         consecutive_cloud_misses = 0
 
                 if ev is None and worker:
-                    ev = await remote_position(worker, start_fen, uci_moves_all[:ply], bd)
+                    ev = await remote_position(worker, start_fen, uci_moves_all[:ply], bd, target_depth)
                 if ev is None:
                     ev = await eval_with_stockfish(
                         bd,
@@ -2408,6 +2423,8 @@ async def analyze_game_sse(req: AnalyzeRequest):
                         time_cap=None,
                         use_cache=True,
                     )
+                if ev["depth"] < target_depth:
+                    raise RuntimeError("Review position below requested depth")
                 if mongo_ready and ev.get("source") in ("cloud", "syzygy", "stockfish", "remote") and can_use_position_cache(bd):
                     mongo_dirty_keys.add(board_epd_key(bd))
                     if len(mongo_dirty_keys) >= 12:
@@ -2418,7 +2435,7 @@ async def analyze_game_sse(req: AnalyzeRequest):
             async with pool.distribute(total_positions, http_client, evaluate) as positions:
                 async for ply, ev in positions:
                     evals.append(ev)
-                    pct = round(((ply + 1) / total_positions) * 98)
+                    pct = round(((ply + 1) / total_positions) * 75)
                     mover = "w" if (ply > 0 and boards[ply - 1].turn == chess.WHITE) else "b"
                     live_cls = classify_move(
                         ply=ply,
@@ -2428,8 +2445,11 @@ async def analyze_game_sse(req: AnalyzeRequest):
                         opening_name=live_opening,
                         opening_plies=live_opening_plies,
                     )
+                    if ply and is_critical_move(live_cls, evals[ply - 1], ev):
+                        critical_plies.append(ply)
                     payload = {
                         "ply": ply,
+                        "criticalDepth": CRITICAL_DEPTH,
                         "total": total_positions - 1,
                         "pct": pct,
                         "san": san_moves[ply - 1] if ply > 0 else "",
@@ -2448,12 +2468,35 @@ async def analyze_game_sse(req: AnalyzeRequest):
                     yield event
                     await asyncio.sleep(0)
 
-            # ---------------- GATE 6: PV-Verified Brilliant Acceptance Check ----------------
+            # Compare both sides of each decision at the same minimum depth.
+            # Adjacent moves share one board. Reuse exact and already-deep results.
+            selected = sorted({i for ply in critical_plies for i in (ply - 1, ply)})
+            pending = [i for i in selected if evals[i]["depth"] < CRITICAL_DEPTH
+                       and evals[i]["source"] != "terminal"]
+            if pending:
+                async def deepen(index, worker):
+                    return await evaluate(pending[index], worker, CRITICAL_DEPTH)
+
+                def critical_event(completed):
+                    data = {"depth": CRITICAL_DEPTH, "completed": completed, "total": len(pending),
+                            "pct": 75 + round(23 * completed / len(pending))}
+                    event = f"event: critical\ndata: {json.dumps(data)}\n\n"
+                    events.append(event)
+                    return event
+
+                yield critical_event(0)
+                async with pool.distribute(len(pending), http_client, deepen, depth=CRITICAL_DEPTH) as positions:
+                    async for index, ev in positions:
+                        evals[pending[index]] = ev
+                        yield critical_event(index + 1)
+
+            # Grade the entire game again only after deeper searches replace the
+            # provisional scores. A sacrifice acceptance line is critical too.
             rejected_brilliants = await verify_brilliant_candidates(
                 boards=boards,
                 parsed_moves=parsed_moves,
                 evals=evals,
-                verify_depth=target_depth,
+                verify_depth=CRITICAL_DEPTH,
             )
 
             report = build_final_report(
@@ -2463,11 +2506,13 @@ async def analyze_game_sse(req: AnalyzeRequest):
                 parsed_moves=parsed_moves,
                 san_moves=san_moves,
                 evals=evals,
-                depth=target_depth,
+                depth=REVIEW_DEPTH,
                 white_rating=req.whiteRating,
                 black_rating=req.blackRating,
                 rejected_brilliant_plies=rejected_brilliants,
             )
+            report["criticalDepth"] = CRITICAL_DEPTH
+            report["criticalPlies"] = critical_plies
             STATS["totalGamesAnalyzed"] += 1
             yield f"event: done\ndata: {json.dumps({'report': report})}\n\n"
         except Exception as exc:

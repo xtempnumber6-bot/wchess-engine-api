@@ -22,10 +22,11 @@ MAX_PEERS = 12
 
 
 class EnginePool:
-    def __init__(self, url, depth):
+    def __init__(self, url, depth, critical_depth=None):
         url = url.rstrip("/")
         self.url = url if ORIGIN.fullmatch(url) else ""
         self.depth = depth
+        self.critical_depth = critical_depth or depth
         self.secret = None
         self.peers = {}
         self.failed_until = {}
@@ -101,7 +102,7 @@ class EnginePool:
             raise HTTPException(409)
         self.nonces[nonce] = int(stamp) + 60
         payload = json.loads(raw)
-        if payload.get("depth") != self.depth:
+        if payload.get("depth") not in (self.depth, self.critical_depth):
             raise HTTPException(409)
         if payload.get("probe"):
             result = {"ready": True}
@@ -129,7 +130,7 @@ class EnginePool:
             return response.json()
 
     @asynccontextmanager
-    async def distribute(self, count, client, evaluate):
+    async def distribute(self, count, client, evaluate, *, depth=None):
         """One outstanding position per server. A failed job goes to the next free server."""
         results = asyncio.Queue()
         peers = self.candidates(REMEMBER) if client and self.secret else []
@@ -139,7 +140,10 @@ class EnginePool:
             try:
                 if url:
                     # Prove membership before disclosing any moves to a possibly recycled URL.
-                    await self.rpc(client, url, {"probe": True}, 45)
+                    probe = {"probe": True}
+                    if depth is not None:
+                        probe["depth"] = depth
+                    await self.rpc(client, url, probe, 45)
                 while True:
                     current = await jobs.get()
                     ev = await evaluate(current, url)
@@ -147,7 +151,8 @@ class EnginePool:
                     current = None
             except Exception as exc:
                 if url:
-                    if not isinstance(exc, httpx.HTTPStatusError) or exc.response.status_code != 429:
+                    # A D19-only node can still serve the first pass during a rolling upgrade.
+                    if not isinstance(exc, httpx.HTTPStatusError) or exc.response.status_code not in (409, 429):
                         self.failed_until[url] = time.time() + FRESH
                 LOG.warning("Review worker unavailable (%s)", type(exc).__name__)
                 if current is not None:

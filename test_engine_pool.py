@@ -16,8 +16,8 @@ from test_review import evaluation
 class PoolTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.db = mongomock.MongoClient().test.engine_nodes
-        self.a = EnginePool("https://first.onrender.com", 19)
-        self.b = EnginePool("https://second.onrender.com", 19)
+        self.a = EnginePool("https://first.onrender.com", 19, 21)
+        self.b = EnginePool("https://second.onrender.com", 19, 21)
         self.b.register(self.db, True)
         self.a.register(self.db, True)
 
@@ -56,6 +56,37 @@ class PoolTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result["depth"], 19)
                 self.assertTrue(search.await_args.args[0].is_repetition(2))
                 self.assertFalse(app.can_use_position_cache(search.await_args.args[0]))
+
+    async def test_signed_deep_search_checks_depth_and_rejects_other_targets(self):
+        transport = httpx.ASGITransport(app=app.app)
+        payload = {"moves": [], "startFen": chess.STARTING_FEN}
+        async with httpx.AsyncClient(transport=transport) as client:
+            with patch.object(app, "pool", self.b), patch.object(app, "eval_with_stockfish") as search:
+                search.return_value = evaluation(20, "e2e4", 21)
+                await self.a.rpc(client, self.b.url, dict(payload, depth=21), 2)
+                self.assertEqual(search.await_args.kwargs["depth"], 21)
+                with self.assertRaises(httpx.HTTPStatusError) as error:
+                    await self.a.rpc(client, self.b.url, dict(payload, depth=25), 2)
+                self.assertEqual(error.exception.response.status_code, 409)
+                search.assert_awaited_once()
+        shallow = dict(evaluation(25, "e2e4", 19), secondCp=13)
+        with patch.object(app.pool, "rpc", return_value=shallow), self.assertRaises(ValueError):
+            await app.remote_position(self.b.url, chess.STARTING_FEN, [], chess.Board(), 21)
+
+    def test_mongo_checkpoint_cannot_downgrade_a_deep_position(self):
+        cache = self.db.database.fen_cache
+        # Exercise the update pipeline directly, avoiding mongomock's older bulk API.
+        def write(ops, ordered):
+            for op in ops:
+                cache.update_one(op._filter, op._doc, upsert=op._upsert)
+
+        with patch.object(app, "mongo_ready", True), patch.object(app, "mongo_fen_col", cache), \
+                patch.object(cache, "bulk_write", side_effect=write):
+            for depth in (19, 21, 19):
+                ev = dict(evaluation(depth, "e2e4", depth), hasMultiPv=True)
+                app._mongo_upsert_many_sync([("test", ev)])
+        saved = cache.find_one({"_id":"test"})
+        self.assertEqual((saved["depth"], saved["whiteCp"]), (21, 21))
 
     async def test_offline_peer_requeues_in_order(self):
         started = asyncio.Event()
