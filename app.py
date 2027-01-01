@@ -10,7 +10,7 @@ import shutil
 import time
 from collections import OrderedDict
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
 from urllib.parse import urlparse
 
 import chess
@@ -48,7 +48,7 @@ from engine_pool import EnginePool
 #   - In-Memory LRU FEN Transposition Cache (zero external deps, ~2-4 MB RAM)
 #   - 7-Piece Syzygy Endgame Tablebase API (tablebase.lichess.ovh) + fallback
 #   - Lichess Cloud Eval Hybrid + offline ECO opening index with transpositions
-#   - 6-Gate PV-Verified SEE Brilliant Detector
+#   - Legal capture and Stockfish verification for tactical sacrifices
 #   - Clean SAN Coach Messages & SAN Principal Variations
 #   - 3-Fold Repetition & 50-Move Rule Awareness + Exact Promotion Matching
 #   - Elo-Anchored, Complexity-Adjusted Game Rating + Lichess Harmonic Accuracy
@@ -109,6 +109,10 @@ CLS_DESC = {
 
 REVIEW_DEPTH = 19
 CRITICAL_DEPTH = 21
+GRADING_VERSION = 2
+MISTAKE_LOSS = 8.0
+GREAT_GAP = 8.0
+BLUNDER_LOSS = 25.0
 pool = EnginePool(os.getenv("RENDER_EXTERNAL_URL", "") if os.getenv("WCHESS_POOL", "1") == "1" else "",
                   REVIEW_DEPTH, CRITICAL_DEPTH)
 OPENINGS, BOOK_POSITIONS = load_book()
@@ -270,6 +274,7 @@ def cache_put(board: chess.Board, ev: Dict[str, Any], has_multi_pv: bool) -> Non
         "whiteMate": ev["whiteMate"],
         "bestMove": ev.get("bestMove", ""),
         "pv": ev.get("pv", ""),
+        "secondMove": ev.get("secondMove"),
         "secondCp": ev.get("secondCp"),
         "secondMate": ev.get("secondMate"),
         "depth": ev.get("depth", 0),
@@ -540,6 +545,7 @@ def _mongo_fetch_many_sync(keys: List[str]) -> Dict[str, Dict[str, Any]]:
                 "whiteMate": doc.get("whiteMate"),
                 "bestMove": doc.get("bestMove", ""),
                 "pv": doc.get("pv", ""),
+                "secondMove": doc.get("secondMove"),
                 "secondCp": doc.get("secondCp"),
                 "secondMate": doc.get("secondMate"),
                 "depth": doc.get("depth", 0),
@@ -557,7 +563,7 @@ def _mongo_upsert_many_sync(items: List[Tuple[str, Dict[str, Any]]]) -> int:
         # A late D19 checkpoint from this or another service must never
         # replace a D21 evaluation. Compare atomically on the MongoDB server.
         fields = {name: ev.get(name) for name in (
-            "whiteCp", "whiteMate", "bestMove", "pv", "secondCp", "secondMate", "depth", "hasMultiPv"
+            "whiteCp", "whiteMate", "bestMove", "pv", "secondMove", "secondCp", "secondMate", "depth", "hasMultiPv"
         )}
         fields["updatedAt"] = now_dt
         deeper = {"$gt": [{"$ifNull": ["$depth", 0]}, fields["depth"]]}
@@ -991,82 +997,6 @@ def estimate_game_elo(
     return max(400, min(3000, round(raw_elo + comp_adj * 0.65)))
 
 
-def check_brilliant_gates_1_to_5(
-    board_before: chess.Board,
-    board_after: chess.Board,
-    move: chess.Move,
-    mover_color: chess.Color,
-    captured_val: int,
-    is_best: bool,
-    wp_before: float,
-    wp_after: float,
-    wp_loss: float,
-    wp_second_gap: Optional[float],
-    is_forced_mate: bool,
-) -> Tuple[bool, Optional[chess.Square]]:
-    """
-    Gates 1-5 of the Chess.com-style SEE Net-Sacrifice Brilliant Detector.
-    Returns (passed, sacrificed_square) so Gate 6 can PV-verify acceptance.
-    """
-    # Gate 1: Soundness (must be top or near-top move, and not losing after)
-    if not (is_best or wp_loss <= 2.0):
-        return False, None
-    if wp_after < 50.0:
-        return False, None
-
-    # Gate 2: Competitive position (no fake brilliants when already crushing +6 or up a rook+)
-    w_mat, b_mat = board_material(board_before)
-    mat_diff_mover = (w_mat - b_mat) if mover_color == chess.WHITE else (b_mat - w_mat)
-    if wp_before >= 88.0 and not is_forced_mate:
-        return False, None
-    if mat_diff_mover >= 5 and not is_forced_mate:
-        return False, None
-
-    # Gate 3: Ignore promotions & equal/profitable captures (e.g. Bxc6 capturing Knight=3)
-    moved_piece = board_before.piece_at(move.from_square)
-    if moved_piece is None or move.promotion is not None:
-        return False, None
-    moved_val = PIECE_VAL.get(moved_piece.piece_type, 0)
-    if captured_val >= moved_val and captured_val >= 3:
-        return False, None
-
-    enemy_color = not mover_color
-
-    # Gate 4: True NET material sacrifice via Static Exchange Evaluation (SEE)
-    sac_sq: Optional[chess.Square] = None
-
-    # 4a. Did the moved piece itself step into a net material loss?
-    if moved_val >= 3:
-        gain_on_dest = see_capture_gain(board_after, move.to_square, enemy_color)
-        if gain_on_dest - captured_val >= 2:
-            sac_sq = move.to_square
-
-    # 4b. Or did mover deliberately leave/expose another non-pawn piece en prise?
-    if sac_sq is None:
-        for ptype in (chess.QUEEN, chess.ROOK, chess.BISHOP, chess.KNIGHT):
-            for sq in board_after.pieces(ptype, mover_color):
-                if sq == move.to_square:
-                    continue
-                gain_after = see_capture_gain(board_after, sq, enemy_color)
-                if gain_after - captured_val < 2:
-                    continue
-                gain_before = see_capture_gain(board_before, sq, enemy_color) if board_before.piece_at(sq) else 0
-                if gain_after > gain_before or (gain_after >= 3 and (wp_second_gap is None or wp_second_gap >= 6.0)):
-                    sac_sq = sq
-                    break
-            if sac_sq is not None:
-                break
-
-    if sac_sq is None:
-        return False, None
-
-    # Gate 5: Filter out simple mutual counter-attacks where quiet alternatives were equally good
-    if wp_second_gap is not None and wp_second_gap < 3.5 and not is_forced_mate:
-        return False, None
-
-    return True, sac_sq
-
-
 # ---------------------------------------------------------------------------
 # 7-Piece Syzygy Tablebase + Lichess Cloud Eval + Stockfish 19 Helpers
 # ---------------------------------------------------------------------------
@@ -1221,6 +1151,7 @@ async def fetch_lichess_cloud(board: chess.Board, multi_pv: int = 2) -> Optional
             "whiteMate": top["whiteMate"],
             "bestMove": top["bestMove"],
             "pv": top["pv"],
+            "secondMove": second["bestMove"] if second else None,
             "secondCp": second["whiteCp"] if second else None,
             "secondMate": second["whiteMate"] if second else None,
             "depth": int(data.get("depth", 30)),
@@ -1318,6 +1249,7 @@ async def eval_with_stockfish(
         "whiteMate": top["whiteMate"],
         "bestMove": top["bestMove"],
         "pv": top["pv"],
+        "secondMove": second["bestMove"] if second else None,
         "secondCp": second["whiteCp"] if second else None,
         "secondMate": second["whiteMate"] if second else None,
         "depth": top["depth"],
@@ -1331,131 +1263,155 @@ async def eval_with_stockfish(
 # Shared review grading and sacrifice verification
 # ---------------------------------------------------------------------------
 
-def assessed_loss(board: chess.Board, move: chess.Move, before: Dict[str, Any],
-                  wp_before: float, wp_after: float) -> float:
-    # Two independent searches can disagree at the horizon. The top choice
-    # and a forced reply have no better alternative at this position.
-    if move.uci() == before.get("bestMove") or board.legal_moves.count() == 1:
-        return 0.0
-    return max(0.0, wp_before - wp_after)
+class MoveGrade(NamedTuple):
+    label: str
+    loss: float
+    gap: Optional[float]
+    acceptance: Optional[chess.Move] = None
 
 
-def concedes_mate(before: Dict[str, Any], after: Dict[str, Any], color: chess.Color) -> bool:
-    sign = 1 if color == chess.WHITE else -1
-    return ((after.get("whiteMate") or 0) * sign < 0 and
-            (before.get("whiteMate") or 0) * sign >= 0)
+def capture_value(board: chess.Board, move: chess.Move) -> int:
+    if board.is_en_passant(move):
+        return 1
+    return PIECE_VAL.get(board.piece_type_at(move.to_square), 0)
 
 
-def classify_move(
-    ply: int,
-    boards: List[chess.Board],
-    parsed_moves: List[chess.Move],
-    evals: List[Dict[str, Any]],
-    opening_name: str,
-    opening_plies: int,
-    ply_offset: int = 0,
-    rejected_brilliant: bool = False,
-) -> str:
-    """Shared rules for streamed moves, final review, variations and previews."""
+def sacrifice_reply(board: chess.Board, played: chess.Board, move: chess.Move,
+                    after: Dict[str, Any], captured: int, only_win: bool) -> Optional[chess.Move]:
+    """Find a concrete legal acceptance. A checking pawn must force a real concession."""
+    if move.promotion:
+        return None
+    value = PIECE_VAL[board.piece_type_at(move.from_square)]
+    if captured >= value and captured >= 3:
+        return None
+    enemy = played.turn
+    best = after.get("bestMove", "")
+    reply = chess.Move.from_uci(best) if legal_pv_head(played, best) else None
+
+    # A pawn check is exceptional only when acceptance is forced or declining
+    # allows mate, and the second-best move would forfeit the win.
+    if (value == 1 and not captured and only_win and played.is_check() and reply
+            and reply.to_square == move.to_square and played.is_capture(reply)
+            and see_capture_gain(played, move.to_square, enemy) == 1):
+        decline_mate = (after.get("secondMate") or 0) * (1 if board.turn else -1)
+        if played.legal_moves.count() == 1 or decline_mate > 0:
+            return reply
+
+    # Test the moved piece first, then pieces newly exposed by the move.
+    targets = [move.to_square] if 3 <= value <= 9 else []
+    for kind in (chess.QUEEN, chess.ROOK, chess.BISHOP, chess.KNIGHT):
+        targets.extend(sq for sq in played.pieces(kind, board.turn) if sq != move.to_square)
+    for sq in targets:
+        gain = see_capture_gain(played, sq, enemy)
+        if gain - captured < 2:
+            continue
+        if sq != move.to_square and gain <= see_capture_gain(board, sq, enemy):
+            continue
+        if reply and reply.to_square == sq:
+            return reply
+        return find_best_enemy_capture(played, sq)
+    return None
+
+
+def hangs_material(played: chess.Board, after: Dict[str, Any], captured: int) -> bool:
+    """Does the opponent's best reply actually win at least a minor piece?"""
+    uci = after.get("bestMove", "")
+    if not legal_pv_head(played, uci):
+        return False
+    reply = chess.Move.from_uci(uci)
+    gain = capture_value(played, reply) - captured
+    if gain < 3:
+        return False
+    sim = played.copy(stack=False)
+    sim.push(reply)
+    return gain - see_capture_gain(sim, reply.to_square, sim.turn) >= 3
+
+
+def grade_move(ply: int, boards: List[chess.Board], parsed_moves: List[chess.Move],
+               evals: List[Dict[str, Any]], opening_name: str, opening_plies: int,
+               ply_offset: int = 0, rejected_brilliant: bool = False) -> MoveGrade:
+    """Use the same evidence for preview, D21 selection, verification and final grading."""
     if ply <= 0 or ply >= len(evals):
-        return ""
+        return MoveGrade("", 0, None)
     i = ply - 1
-    board_b = boards[i]
-    board_a = boards[ply]
-    mv = parsed_moves[i]
-    mover_bool = board_b.turn
-    mover = "w" if mover_bool == chess.WHITE else "b"
-    before = evals[i]
-    after = evals[ply]
+    board, played = boards[i], boards[ply]
+    move = parsed_moves[i]
+    before, after = evals[i], evals[ply]
+    sign = 1 if board.turn else -1
 
-    wp_b_w = win_prob_white(before["whiteCp"], before["whiteMate"])
-    wp_a_w = win_prob_white(after["whiteCp"], after["whiteMate"])
-    wp_b = wp_b_w if mover == "w" else (100.0 - wp_b_w)
-    wp_a = wp_a_w if mover == "w" else (100.0 - wp_a_w)
-    wp_loss = assessed_loss(board_b, mv, before, wp_b, wp_a)
+    def chance(cp, mate):
+        wp = win_prob_white(cp, mate)
+        return wp if board.turn else 100 - wp
 
-    wp_sec_gap: Optional[float] = None
+    start = chance(before["whiteCp"], before["whiteMate"])
+    end = chance(after["whiteCp"], after["whiteMate"])
+    gap = None
     if before.get("secondCp") is not None or before.get("secondMate") is not None:
-        wp_sec_w = win_prob_white(before.get("secondCp"), before.get("secondMate"))
-        wp_sec = wp_sec_w if mover == "w" else (100.0 - wp_sec_w)
-        wp_sec_gap = max(0.0, wp_b - wp_sec)
+        gap = max(0.0, start - chance(before.get("secondCp"), before.get("secondMate")))
 
-    cap_p = board_b.piece_at(mv.to_square)
-    if cap_p is None and board_b.is_en_passant(mv):
-        cap_val = 1
-    else:
-        cap_val = PIECE_VAL.get(cap_p.piece_type, 0) if cap_p else 0
+    # Equal root scores are genuine ties. Probability saturation or a deeper
+    # child score alone cannot make a different move the engine's first choice.
+    top = move.uci() == before.get("bestMove")
+    tied = (move.uci() == before.get("secondMove") and
+            before["whiteCp"] == before.get("secondCp") and
+            before["whiteMate"] == before.get("secondMate"))
+    forced = board.legal_moves.count() == 1
+    mate = played.is_checkmate()
+    loss = 0.0 if top or tied or forced or mate else max(0.0, start - end)
+    drop = round(loss, 2)
 
-    best_before = before.get("bestMove") or ""
-    is_best = bool(best_before and mv.uci().lower() == best_before.lower())
+    def grade(label, acceptance=None):
+        return MoveGrade(label, loss, gap, acceptance)
 
-    after_mate = after.get("whiteMate")
-    before_mate = before.get("whiteMate")
-    is_mate_by_mover = board_a.is_checkmate() and (
-        (mover == "w" and board_a.turn == chess.BLACK)
-        or (mover == "b" and board_a.turn == chess.WHITE)
-    )
-    is_forced_mate = is_mate_by_mover or (
-        after_mate is not None
-        and ((mover == "w" and after_mate > 0) or (mover == "b" and after_mate < 0))
-    )
-    found_new_mate = is_forced_mate and not (
-        before_mate is not None
-        and ((mover == "w" and before_mate > 0) or (mover == "b" and before_mate < 0))
-    )
+    if mate or forced:
+        return grade("best")
+    if opening_name and ply <= opening_plies and drop < 5:
+        return grade("book")
 
-    if not is_best and wp_loss > 0 and concedes_mate(before, after, mover_bool):
-        return "blunder"
-    if opening_name and ply <= opening_plies and round(wp_loss, 2) < 5:
-        return "book"
-    if board_b.legal_moves.count() == 1:
-        return "best"
+    captured = capture_value(board, move)
+    only_win = top and gap is not None and end >= 65 and start - gap <= 55 and gap >= 10
+    if (not rejected_brilliant and ply + ply_offset > 4 and end >= 50 and drop <= 2
+            and (gap is None or gap >= 3.5) and (start < 88 or only_win)):
+        white, black = board_material(board)
+        if (white - black) * sign < 5 or only_win:
+            acceptance = sacrifice_reply(board, played, move, after, captured, only_win)
+            if acceptance:
+                return grade("brilliant", acceptance)
 
-    if ply + ply_offset > 4 and not rejected_brilliant:
-        passed_1_5, _ = check_brilliant_gates_1_to_5(
-            board_before=board_b,
-            board_after=board_a,
-            move=mv,
-            mover_color=mover_bool,
-            captured_val=cap_val,
-            is_best=is_best,
-            wp_before=wp_b,
-            wp_after=wp_a,
-            wp_loss=wp_loss,
-            wp_second_gap=wp_sec_gap,
-            is_forced_mate=is_forced_mate,
-        )
-        if passed_1_5:
-            return "brilliant"
+    if top and ply + ply_offset > 6 and end >= 45 and gap is not None and gap >= GREAT_GAP:
+        # A large MultiPV gap also occurs when simply taking back a piece,
+        # capturing the checker, or collecting free material.
+        recapture = (i > 0 and parsed_moves[i - 1].to_square == move.to_square
+                     and boards[i - 1].is_capture(parsed_moves[i - 1]))
+        routine = captured and (recapture or board.is_check() or
+                                captured > see_capture_gain(played, move.to_square, played.turn))
+        if not routine and start - gap < 70:
+            return grade("great")
+    if top or tied:
+        return grade("best")
 
-    recapture = (i > 0 and parsed_moves[i - 1].to_square == mv.to_square
-                 and boards[i - 1].is_capture(parsed_moves[i - 1]))
-    if (is_best and ply + ply_offset > 6 and 45 <= wp_a and wp_b < 95
-            and not (recapture and cap_val >= 5)
-            and wp_sec_gap is not None and wp_sec_gap >= (8 if found_new_mate else 10)):
-        return "great"
-    if is_best:
-        return "best"
+    # Loss is measured in percentage points from the mover's perspective.
+    # Losing a win but retaining equality is a missed chance. Reserve a
+    # blunder for a major swing or a concrete tactical collapse.
+    allows_mate = ((after.get("whiteMate") or 0) * sign < 0 and
+                   (before.get("whiteMate") or 0) * sign >= 0)
+    if allows_mate and (start >= 15 or abs(after["whiteMate"]) <= 2):
+        return grade("blunder")
+    if start >= 70 and 35 <= end <= 55:
+        return grade("miss")
+    if drop >= BLUNDER_LOSS:
+        return grade("blunder")
+    if drop >= 5 and hangs_material(played, after, captured):
+        return grade("blunder" if drop >= 15 else "mistake")
+    if drop >= MISTAKE_LOSS:
+        return grade("mistake")
+    if drop >= 5:
+        return grade("inaccuracy")
+    return grade("good" if drop >= 2 else "excellent")
 
-    # Use the same precision as wpLoss in the public report. A small change
-    # in a lost position can still hide a major piece left hanging.
-    loss = round(wp_loss, 2)
-    if loss < 2:
-        return "excellent"
-    if loss < 5:
-        return "good"
-    if wp_b >= 70 and 35 <= wp_a <= 55:
-        return "miss"
-    if loss >= 15:
-        return "blunder"
-    if loss >= 10:
-        return "mistake"
-    if abs(before["whiteCp"] - after["whiteCp"]) >= 250 and legal_pv_head(board_a, after.get("bestMove", "")):
-        reply = chess.Move.from_uci(after["bestMove"])
-        if board_a.piece_type_at(reply.to_square) in (chess.ROOK, chess.QUEEN):
-            if see_capture_gain(board_a, reply.to_square, board_a.turn) - cap_val >= 3:
-                return "mistake"
-    return "inaccuracy"
+
+def classify_move(ply, boards, parsed_moves, evals, opening_name, opening_plies):
+    return grade_move(ply, boards, parsed_moves, evals, opening_name, opening_plies).label
 
 
 def is_critical_move(grade: str, before: Dict[str, Any], after: Dict[str, Any]) -> bool:
@@ -1471,11 +1427,17 @@ def is_critical_move(grade: str, before: Dict[str, Any], after: Dict[str, Any]) 
 
     if mate_side(before) != mate_side(after):
         return True
+    # Check close calls before deciding between Best and Great or between
+    # Inaccuracy and Mistake. Never treat a missing second PV as a draw.
+    start = win_prob_white(before["whiteCp"], before["whiteMate"])
+    if grade == "best" and (before.get("secondCp") is not None or before.get("secondMate") is not None):
+        gap = abs(start - win_prob_white(before.get("secondCp"), before.get("secondMate")))
+        if GREAT_GAP - 2 <= gap < GREAT_GAP:
+            return True
     # Recheck conflicting independent searches even if the played move was
     # first choice (and therefore assigned zero loss during initial grading).
-    swing = win_prob_white(before["whiteCp"], before["whiteMate"]) - win_prob_white(
-        after["whiteCp"], after["whiteMate"])
-    return abs(swing) >= 10
+    swing = abs(start - win_prob_white(after["whiteCp"], after["whiteMate"]))
+    return swing >= 10 or (grade == "inaccuracy" and swing >= MISTAKE_LOSS - 1)
 
 
 async def verify_brilliant_candidates(
@@ -1485,103 +1447,59 @@ async def verify_brilliant_candidates(
     verify_depth: int = REVIEW_DEPTH,
     ply_offset: int = 0,
 ) -> Set[int]:
-    """
-    Gate 6 (PV-Verified Acceptance Check):
-    For any ply that passes Gates 1-5, push opponent's best capture of the sacrificed
-    piece and verify with Stockfish that mover's advantage still holds (>= 50% and
-    doesn't collapse > 6% from wp_after). Returns set of rejected plies.
-    """
+    """Verify the sacrifice against the actual acceptance, even if the player declined it."""
     rejected: Set[int] = set()
-    win_probs_w = [win_prob_white(ev["whiteCp"], ev["whiteMate"]) for ev in evals]
-    checks_done = 0
-
-    for i, mv in enumerate(parsed_moves):
-        ply = i + 1
-        if ply + ply_offset <= 4:
+    searches = 0
+    for ply in range(1, len(parsed_moves) + 1):
+        grade = grade_move(ply, boards, parsed_moves, evals, "", 0, ply_offset=ply_offset)
+        reply = grade.acceptance
+        if reply is None:
             continue
-        if checks_done >= 4:
-            # Do not award unverified sacrifices beyond this job's verification budget.
-            rejected.add(ply)
-            continue
-
-        board_b = boards[i]
-        board_a = boards[ply]
-        mover_bool = board_b.turn
-        mover = "w" if mover_bool == chess.WHITE else "b"
-        before = evals[i]
-        after = evals[ply]
-
-        wp_b = win_probs_w[i] if mover == "w" else (100.0 - win_probs_w[i])
-        wp_a = win_probs_w[ply] if mover == "w" else (100.0 - win_probs_w[ply])
-        wp_loss = assessed_loss(board_b, mv, before, wp_b, wp_a)
-
-        wp_sec_gap: Optional[float] = None
-        if before.get("secondCp") is not None or before.get("secondMate") is not None:
-            wp_sec_w = win_prob_white(before.get("secondCp"), before.get("secondMate"))
-            wp_sec = wp_sec_w if mover == "w" else (100.0 - wp_sec_w)
-            wp_sec_gap = max(0.0, wp_b - wp_sec)
-
-        cap_p = board_b.piece_at(mv.to_square)
-        if cap_p is None and board_b.is_en_passant(mv):
-            cap_val = 1
+        played = boards[ply]
+        if (ply < len(parsed_moves) and parsed_moves[ply] == reply
+                and evals[ply + 1]["depth"] >= verify_depth):
+            accepted = evals[ply + 1]
         else:
-            cap_val = PIECE_VAL.get(cap_p.piece_type, 0) if cap_p else 0
-
-        best_before = before.get("bestMove") or ""
-        is_best = bool(best_before and mv.uci().lower() == best_before.lower())
-
-        after_mate = after.get("whiteMate")
-        is_mate_by_mover = board_a.is_checkmate() and (
-            (mover == "w" and board_a.turn == chess.BLACK)
-            or (mover == "b" and board_a.turn == chess.WHITE)
-        )
-        is_forced_mate = is_mate_by_mover or (
-            after_mate is not None
-            and ((mover == "w" and after_mate > 0) or (mover == "b" and after_mate < 0))
-        )
-
-        passed_1_5, sac_sq = check_brilliant_gates_1_to_5(
-            board_before=board_b,
-            board_after=board_a,
-            move=mv,
-            mover_color=mover_bool,
-            captured_val=cap_val,
-            is_best=is_best,
-            wp_before=wp_b,
-            wp_after=wp_a,
-            wp_loss=wp_loss,
-            wp_second_gap=wp_sec_gap,
-            is_forced_mate=is_forced_mate,
-        )
-        if not passed_1_5 or sac_sq is None or is_forced_mate:
-            continue
-
-        accept_mv = find_best_enemy_capture(board_a, sac_sq)
-        if accept_mv is None:
-            continue
-
-        sim = board_a.copy(stack=False)
-        sim.push(accept_mv)
-        checks_done += 1
-
-        ev_acc = await eval_with_stockfish(
-            sim,
-            depth=verify_depth,
-            multi_pv=1,
-            time_cap=None if verify_depth >= REVIEW_DEPTH else 0.50,
-            use_cache=True,
-        )
-        wp_acc_w = win_prob_white(ev_acc["whiteCp"], ev_acc["whiteMate"])
-        wp_acc = wp_acc_w if mover == "w" else (100.0 - wp_acc_w)
-        if wp_acc < 50.0 or (wp_a - wp_acc) > 6.5:
+            sim = played.copy(stack=True)
+            sim.push(reply)
+            accepted = cache_get(sim, min_depth=verify_depth, need_second=False)
+            if accepted is None:
+                if searches >= 4:
+                    rejected.add(ply)
+                    continue
+                searches += 1
+                accepted = await eval_with_stockfish(
+                    sim, depth=verify_depth, multi_pv=1,
+                    time_cap=None if verify_depth >= REVIEW_DEPTH else 0.50,
+                )
+        wp = win_prob_white(evals[ply]["whiteCp"], evals[ply]["whiteMate"])
+        verified = win_prob_white(accepted["whiteCp"], accepted["whiteMate"])
+        if not boards[ply - 1].turn:
+            wp, verified = 100 - wp, 100 - verified
+        if verified < 50 or wp - verified > 6.5:
             rejected.add(ply)
-
     return rejected
 
 
 # ---------------------------------------------------------------------------
 # Final Report Builder
 # ---------------------------------------------------------------------------
+
+def sacrifice_coach(board: chess.Board, reply: chess.Move) -> str:
+    piece = chess.piece_name(board.piece_type_at(reply.to_square))
+    lead = f"Brilliant {piece} sacrifice!"
+    replies = list(board.legal_moves)
+    if len(replies) == 1:
+        return f"{lead} {board.san(reply)} is forced."
+    if len(replies) == 2:
+        other = next(m for m in replies if m != reply)
+        sim = board.copy(stack=False)
+        sim.push(other)
+        for move in sim.legal_moves:
+            if sim.gives_check(move) and sim.san(move).endswith("#"):
+                return f"{lead} If {board.san(other)}, then {sim.san(move)}."
+    return f"{lead} The position holds even after {board.san(reply)}."
+
 
 def build_final_report(
     game_id: str,
@@ -1628,19 +1546,11 @@ def build_final_report(
         before = evals[i]
         after = evals[ply]
 
-        wp_before_w = win_probs_white[i]
-        wp_after_w = win_probs_white[ply]
-        wp_before = wp_before_w if mover == "w" else (100.0 - wp_before_w)
-        wp_after = wp_after_w if mover == "w" else (100.0 - wp_after_w)
-        wp_loss = assessed_loss(board_before, mv, before, wp_before, wp_after)
-
-        # Gap between #1 and #2 engine choice (from MultiPV=2)
-        wp_second_gap: Optional[float] = None
-        if before.get("secondCp") is not None or before.get("secondMate") is not None:
-            wp_sec_w = win_prob_white(before.get("secondCp"), before.get("secondMate"))
-            wp_sec = wp_sec_w if mover == "w" else (100.0 - wp_sec_w)
-            wp_second_gap = max(0.0, wp_before - wp_sec)
-            second_gaps.append(wp_second_gap)
+        grade = grade_move(ply, boards, parsed_moves, evals, opening, opening_plies,
+                           ply_offset=ply_offset, rejected_brilliant=ply in rejected_brilliants)
+        cls, wp_loss = grade.label, grade.loss
+        if grade.gap is not None:
+            second_gaps.append(grade.gap)
 
         move_acc = max(0.0, min(100.0, 103.1668100711649 * math.exp(-0.04354415386753951 * wp_loss) - 3.166924740191411 + 1))
         acc_entries.append((ply, mover, move_acc))
@@ -1652,9 +1562,6 @@ def build_final_report(
 
         best_before = before.get("bestMove") or ""
         best_before_san = uci_to_san(board_before, best_before) if best_before else ""
-        is_best = uci == best_before
-        cls = classify_move(ply, boards, parsed_moves, evals, opening, opening_plies,
-                            ply_offset=ply_offset, rejected_brilliant=ply in rejected_brilliants)
         counts[mover][cls] += 1
 
         # Clean SAN Coach Explanation
@@ -1663,15 +1570,19 @@ def build_final_report(
         if cls == "book" and opening:
             coach_msg = f"{opening}."
         elif cls == "brilliant":
-            coach_msg = f"Brilliant sacrifice! ({eval_str})"
+            coach_msg = sacrifice_coach(board_after, grade.acceptance)
         elif cls == "great":
             coach_msg = f"Great find — the only strong move here! ({eval_str})"
         elif cls == "miss":
             coach_msg = f"Missed a winning chance. Better was {better_label or 'the top line'}."
-        elif cls in ("blunder", "mistake", "inaccuracy") and better_label and not is_best:
+        elif cls in ("blunder", "mistake", "inaccuracy") and better_label and uci != best_before:
             coach_msg = f"{cls.capitalize()}. Better was {better_label}."
         elif cls == "best":
-            if after.get("source") == "syzygy":
+            if board_after.is_checkmate():
+                coach_msg = "Checkmate."
+            elif board_before.legal_moves.count() == 1:
+                coach_msg = "The only legal move."
+            elif after.get("source") == "syzygy":
                 coach_msg = f"Best move — Syzygy Tablebase ({eval_str})."
             else:
                 coach_msg = f"Best move ({eval_str})."
@@ -1762,6 +1673,7 @@ def build_final_report(
 
     return {
         "gameId": game_id,
+        "gradingVersion": GRADING_VERSION,
         "engine": engine_name,
         "depth": depth,
         "opening": opening,
@@ -1822,6 +1734,7 @@ async def health():
         "uptimeSec": int(time.time() - START_TIME),
         "reviewDepth": REVIEW_DEPTH,
         "criticalDepth": CRITICAL_DEPTH,
+        "gradingVersion": GRADING_VERSION,
         "openingsLoaded": len(OPENINGS),
         "openingPositions": len(BOOK_POSITIONS),
         "cacheSize": len(fen_cache),
@@ -2450,6 +2363,7 @@ async def analyze_game_sse(req: AnalyzeRequest):
                     payload = {
                         "ply": ply,
                         "criticalDepth": CRITICAL_DEPTH,
+                        "gradingVersion": GRADING_VERSION,
                         "total": total_positions - 1,
                         "pct": pct,
                         "san": san_moves[ply - 1] if ply > 0 else "",

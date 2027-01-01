@@ -30,8 +30,9 @@ URL. Replicas behind a single URL count as one service.
 
 Check `/health` for `reviewDepth: 19` and `criticalDepth: 21`. Each full review
 starts at D19. The first pass flags provisional Mistake, Blunder, Miss, Great
-and Brilliant moves, changes in forced mate, and win probability swings of at
-least 10 percentage points. The second pass checks the positions before and
+and Brilliant moves, changes in forced mate, win probability swings of at
+least 10 percentage points and close calls around the Great and Mistake
+thresholds. The second pass checks the positions before and
 after each flagged move at D21. Shared positions are checked once. Exact endings
 and sufficiently deep cached results are reused. Live bot moves retain priority.
 
@@ -40,6 +41,25 @@ final `done` report for grades and accuracy. Its `depth` remains 19, `criticalPl
 lists the flagged moves starting at 1, and `evals` contains the actual depth for
 each board starting at 0. An empty list means the first pass found no critical
 moves. Older D19 workers can still help with the first pass during deployment.
+
+## Move grading
+
+The coordinator returns `gradingVersion: 2` in health, progress and review
+data. Win chance is measured from the mover's side. Loss is the positive
+difference between win chance before and after the move in percentage points.
+A forced move, checkmate or either of two exactly tied top engine moves
+receives zero loss.
+
+- A routine recapture or clean material gain can be Best. Great requires a
+  non-routine top move and a gap of at least 8 points to the next choice.
+- Brilliant requires a legal sacrifice and a sound continuation. In an already
+  winning position, the next choice must give up the win. A pawn check can
+  qualify when the pawn is lost, taking it is forced or declining allows mate,
+  and only the checking move preserves the win. Stockfish checks the acceptance
+  even when the opponent declined in the game.
+- Losses of 5, 8 and 25 points normally mark Inaccuracy, Mistake and Blunder.
+  A winning chance that falls back to roughly even can be a Miss. Allowing
+  forced mate or losing a piece after recaptures can raise the severity.
 
 ## Availability
 
