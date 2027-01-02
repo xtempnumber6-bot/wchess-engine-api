@@ -29,7 +29,7 @@ class AnalystTest(unittest.IsolatedAsyncioTestCase):
             app.AnalyzeRequest(mode="other")
 
     async def test_depth_profiles_and_live_lines(self):
-        for mode, depth, critical in (("fast", 12, 14), ("medium", 16, 18), ("deep", 19, 21)):
+        for mode, depth, critical in (("fast", 14, 16), ("medium", 16, 18), ("deep", 19, 21)):
             req = app.AnalyzeRequest(mode=mode, moves=["e2e4"])
             def search(board, **opts):
                 pv = "e7e5 g1f3 b8c6 f1b5 a7a6" if board.ply() else "d2d4 d7d5"
@@ -72,7 +72,7 @@ class AnalystTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await post(client, "prepare", mode="fast", pgn="1. e4 e4"))["status"], "invalid")
             self.assertEqual((await post(client, "run"))["status"], "missing")
             await post(client, "prepare", mode="fast", pgn=PGN)
-            with patch.object(app, 'eval_with_stockfish', return_value=evaluation(0, "a2a3", 14)), \
+            with patch.object(app, 'eval_with_stockfish', return_value=evaluation(0, "a2a3", 16)), \
                     patch.object(app, 'mongo_ready', False), patch.object(app, 'cache_get', return_value=None):
                 for _ in range(50):
                     res = await post(client, "run")
@@ -180,7 +180,7 @@ class AnalystTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(app, "eval_with_stockfish", side_effect=RuntimeError("stopped")):
             self.assertIn("error", await self.paste(**fields))
         self.assertEqual(db.pgnReviews.count_documents({}), 0)
-        with patch.object(app, "eval_with_stockfish", return_value=evaluation(0, "a2a3", 14)) as search:
+        with patch.object(app, "eval_with_stockfish", return_value=evaluation(0, "a2a3", 16)) as search:
             one, two = await asyncio.gather(self.paste(**fields), self.paste(**fields))
             self.assertEqual(search.await_count, 2)
         self.assertEqual(one["report"], two["report"])
@@ -197,7 +197,7 @@ class AnalystTest(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(app, "pool_database", return_value=db))
         self.enterContext(patch.object(app, "cache_get", return_value=None))
         fields = dict(mode="fast", moves=["e2e4", "e7e5"])
-        with patch.object(app, "eval_with_stockfish", return_value=evaluation(0, "a2a3", 14)):
+        with patch.object(app, "eval_with_stockfish", return_value=evaluation(0, "a2a3", 16)):
             stream = await app.analyze_game_sse(app.AnalyzeRequest(**fields))
             self.assertIn("event: progress", await anext(stream.body_iterator))
             await stream.body_iterator.aclose()

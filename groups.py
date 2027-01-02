@@ -51,6 +51,8 @@ def dispatch(db, data):
     if not _initialized:
         rooms.create_index("creator", unique=True, sparse=True)
         posts.create_index([("room", 1), ("_id", -1)])
+        rooms.create_index([("active", 1), ("members", 1)])
+        posts.create_index([("replyTo", 1), ("unread", 1), ("room", 1), ("_id", 1)])
         reports.create_index([("room", 1), ("_id", -1)])
         reports.create_index([("post", 1), ("by", 1)], unique=True)
         bots = data["bots"]
@@ -96,6 +98,13 @@ def dispatch(db, data):
         for total in totals:
             if total["_id"] in rows:
                 rows[total["_id"]]["messages"] = total["n"]
+        joined_ids = [i for i, row in rows.items() if row["joined"]]
+        if joined_ids:
+            for total in posts.aggregate([
+                {"$match": {"room": {"$in": joined_ids}, "replyTo": uid, "unread": True, "removed": {"$ne": True}}},
+                {"$group": {"_id": "$room", "n": {"$sum": 1}}},
+            ]):
+                rows[total["_id"]]["mentions"] = total["n"]
         mine = rooms.find_one({"creator": uid}, {"_id": 1})
         return dict(hasJoined=joined, groups=[rows[i] for i in ids if i in rows], more=len(page) > 20,
                     mine=mine["_id"] if mine else None)
@@ -175,9 +184,34 @@ def dispatch(db, data):
     if action == "reports" and moderator:
         return dict(reports=[dict(text=r["text"], reason=r["reason"], author=r["author"], id=r["post"])
                              for r in reports.find({"room": gid}).sort("_id", -1).limit(50)])
+    if data.get("post") and not ObjectId.is_valid(data["post"]):
+        return dict(error="Invalid message.")
+
+    def message(post):
+        post["id"] = str(post.pop("_id"))
+        post["mine"] = post["uid"] == uid
+        post["admin"] = (gid != "main" and post["uid"] == g["owner"])
+        post["muted"] = moderator and str(post["uid"]) in g.get("mutes", {})
+        post["author"] = display_name(post["uid"], post["author"])
+        post.pop("unread", None)
+        return post
+
+    pending = {"room": gid, "replyTo": uid, "unread": True, "removed": {"$ne": True}}
+    joined = uid in g["members"]
+    if action in ("mention", "seen"):
+        if not joined:
+            return dict(error="Join the group first.")
+        if action == "mention":
+            post = posts.find_one(pending, sort=[("_id", 1)])
+            return dict(message=message(post) if post else None)
+        if data.get("post"):
+            posts.update_one({**pending, "_id": ObjectId(data["post"])}, {"$set": {"unread": False}})
+        return dict(mentions=posts.count_documents(pending))
     if action == "read":
         query = {"room": gid, "removed": {"$ne": True}}
         cursor = data["cursor"]
+        if cursor and not ObjectId.is_valid(cursor):
+            return dict(error="Invalid cursor.")
         if cursor:
             query["_id"] = {"$lt" if data["older"] else "$gt": ObjectId(cursor)}
         direction = 1 if cursor and not data["older"] else -1
@@ -185,13 +219,8 @@ def dispatch(db, data):
         page = items[:30]
         if direction < 0:
             page.reverse()
-        for post in page:
-            post["id"] = str(post.pop("_id"))
-            post["mine"] = post["uid"] == uid
-            post["admin"] = (gid != "main" and post["uid"] == g["owner"])
-            post["muted"] = moderator and str(post["uid"]) in g.get("mutes", {})
-            post["author"] = display_name(post["uid"], post["author"])
-        return dict(group=summary(g), messages=page, more=len(items) > 30)
+        return dict(group=summary(g), messages=[message(post) for post in page], more=len(items) > 30,
+                    mentions=posts.count_documents(pending) if joined else 0)
     if action == "remove" and moderator:
         posts.update_one({"_id": ObjectId(data["post"]), "room": gid}, {"$set": {"removed": True}})
         rooms.update_one({**match, "lastId": data["post"]}, {"$unset": {"last": ""}})
@@ -217,6 +246,11 @@ def dispatch(db, data):
             return dict(error="Please use respectful language.")
         if re.search(r"(.)\1{14,}", key) or len(re.findall(r"https?://|t\.me/", key)) > 3:
             return dict(error="Too much repetition or too many links.")
+        parent = None
+        if data["post"]:
+            parent = posts.find_one({"_id": ObjectId(data["post"]), "room": gid, "removed": {"$ne": True}})
+            if not parent:
+                return dict(error="Original message unavailable.")
         # Conditional write keeps simultaneous posts from bypassing the limits.
         current = profiles.find_one({"_id": uid}) or {}
         if sticker:
@@ -235,10 +269,9 @@ def dispatch(db, data):
         post = dict(room=gid, uid=uid, author=author, text=text, game=data.get("game"), time=now)
         if sticker:
             post["sticker"] = sticker
-        if data["post"]:
-            parent = posts.find_one({"_id": ObjectId(data["post"]), "room": gid, "removed": {"$ne": True}})
-            if parent:
-                post["quote"] = parent["author"] + " · " + parent["text"][:100]
+        if parent:
+            post.update(parent=data["post"], replyTo=parent["uid"], unread=parent["uid"] != uid,
+                        quote=parent["author"] + " · " + parent["text"][:100])
         pid = posts.insert_one(post).inserted_id
         rooms.update_one(match, {"$set": {"last": author + " · " + text[:64], "lastId": str(pid)}})
         return {}
