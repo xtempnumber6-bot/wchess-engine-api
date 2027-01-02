@@ -14,7 +14,9 @@ URL. Replicas behind a single URL count as one service.
 3. Set `MONGODB_URI` in Render and set `MONGODB_DB` to the primary database name
    (default `wchess_engine`). The database must allow connections from the new service.
    Use a dedicated MongoDB user with read/write access limited to `engine_nodes`
-   and `fen_cache` for workers. The cache TTL index can be created by the primary.
+   and `fen_cache` for position workers. A service that also handles Mini App
+   failover reviews needs read/write and index access to `pgnReviews`.
+   Only the Telegram coordinator needs `analystReviews` access.
    Keep credentials out of Git. Workers do not require the bot token or archive key.
 4. Render supplies `RENDER_EXTERNAL_URL` automatically. Use one Uvicorn process per
    service. Each service registers on startup and refreshes its heartbeat every
@@ -41,6 +43,26 @@ final `done` report for grades and accuracy. Its `depth` remains 19, `criticalPl
 lists the flagged moves starting at 1, and `evals` contains the actual depth for
 each board starting at 0. An empty list means the first pass found no critical
 moves. Older D19 workers can still help with the first pass during deployment.
+
+## Imported PGNs
+
+Mini App pastes and Telegram `/analyst` in groups and DMs share completed
+reports in `pgnReviews`. A match requires the same legal mainline, starting
+FEN, player ratings, mode, depth profile and grading version. Bump
+`GRADING_VERSION` when changing the grading rules. The cache excludes player
+names, chat identifiers and PGN comments. The private Telegram job stores its
+own display data and a reference to the shared report.
+
+The first completed report wins for seven days. A repeat request does not
+extend the expiry. MongoDB deletes old entries via the `expires` TTL index.
+Both import paths check expiry on read. Only completed reviews are stored.
+If the cache is unavailable, the Mini App can still run a fresh review.
+Telegram jobs require their private MongoDB storage. Native game reviews
+keep their existing per-match storage and quota rules.
+
+Check `/health` for `pgnCacheDays: 7` and `mongoReady: true`. To verify writes,
+paste the same PGN twice at the same mode. The second `/analyze` stream should
+return a single `done` event with `cached: true`.
 
 ## Move grading
 

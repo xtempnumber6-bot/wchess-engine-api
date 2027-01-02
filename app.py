@@ -9,6 +9,7 @@ import random
 import shutil
 import time
 from collections import OrderedDict
+from contextlib import aclosing
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Literal, NamedTuple, Optional, Set, Tuple
 from urllib.parse import urlparse
@@ -40,7 +41,7 @@ except ImportError:
 
 from openings_book import load_book
 from engine_pool import EnginePool
-from analyst import register_analyst
+from analyst import PgnReviews, REVIEW_TTL, register_analyst
 
 # ---------------------------------------------------------------------------
 # W Chess — Native Stockfish 19 NNUE Game Review & Branch Eval Server (v2.0)
@@ -112,6 +113,7 @@ REVIEW_DEPTH = 19
 CRITICAL_DEPTH = 21
 REVIEW_MODES = {"fast": (12, 14), "medium": (16, 18), "deep": (REVIEW_DEPTH, CRITICAL_DEPTH)}
 GRADING_VERSION = 2
+pgn_reviews = PgnReviews(REVIEW_MODES, GRADING_VERSION)
 MISTAKE_LOSS = 8.0
 GREAT_GAP = 8.0
 BLUNDER_LOSS = 25.0
@@ -1738,6 +1740,7 @@ async def health():
         "uptimeSec": int(time.time() - START_TIME),
         "reviewDepth": REVIEW_DEPTH,
         "reviewModes": REVIEW_MODES,
+        "pgnCacheDays": REVIEW_TTL.days,
         "criticalDepth": CRITICAL_DEPTH,
         "gradingVersion": GRADING_VERSION,
         "openingsLoaded": len(OPENINGS),
@@ -2153,7 +2156,9 @@ def replay_game(req: AnalyzeRequest):
             mv = chess.Move.from_uci(uci.strip())
             if mv not in cur_board.legal_moves:
                 raise ValueError(f"Illegal move {uci}")
-            san = req.sanMoves[idx] if idx < len(req.sanMoves) and req.sanMoves[idx] else cur_board.san(mv)
+            # Shared PGNs must never contain notation supplied by a previous client.
+            supplied = req.sanMoves[idx] if req.gameId != "custom" and idx < len(req.sanMoves) else ""
+            san = supplied or cur_board.san(mv)
             cur_board.push(mv)
             parsed_moves.append(mv)
             san_moves.append(san)
@@ -2282,6 +2287,18 @@ async def analyze_game_sse(req: AnalyzeRequest):
     started = time.monotonic()
     normal_depth, critical_depth = REVIEW_MODES[req.mode]
     start_fen, boards, parsed_moves, san_moves = replay_game(req)
+    uci_moves_all = [m.uci() for m in parsed_moves]
+    white_rating, black_rating = req.whiteRating, req.blackRating
+    if req.gameId == "custom":
+        start_fen = boards[0].fen()
+        white_rating = white_rating or 1500
+        black_rating = black_rating or 1500
+
+    def done(report, saved=None, cached=False):
+        data = {"report": report}
+        if saved is not None:
+            data.update(cached=cached, expiresAt=saved["expires"].replace(tzinfo=timezone.utc).isoformat())
+        return f"event: done\ndata: {json.dumps(data)}\n\n"
 
     def snapshot(ply, ev):
         pv = (ev.get("pv") or ev.get("bestMove") or "").split()
@@ -2295,7 +2312,7 @@ async def analyze_game_sse(req: AnalyzeRequest):
         }
 
 
-    async def event_stream():
+    async def fresh_events(db=None, review_key=None):
         STATS["queueWaiting"] += 1
         key = progress_key(req)
         events = []
@@ -2315,7 +2332,6 @@ async def analyze_game_sse(req: AnalyzeRequest):
             evals: List[Dict[str, Any]] = []
             critical_plies = []
             consecutive_cloud_misses = 0
-            uci_moves_all = [m.uci() for m in parsed_moves]
             live_opening, live_opening_plies = (
                 detect_opening(uci_moves_all) if start_fen == chess.STARTING_FEN else ("", 0)
             )
@@ -2435,8 +2451,8 @@ async def analyze_game_sse(req: AnalyzeRequest):
                 san_moves=san_moves,
                 evals=evals,
                 depth=normal_depth,
-                white_rating=req.whiteRating,
-                black_rating=req.blackRating,
+                white_rating=white_rating,
+                black_rating=black_rating,
                 rejected_brilliant_plies=rejected_brilliants,
             )
             report["mode"] = req.mode
@@ -2444,7 +2460,8 @@ async def analyze_game_sse(req: AnalyzeRequest):
             report["criticalDepth"] = critical_depth
             report["criticalPlies"] = critical_plies
             STATS["totalGamesAnalyzed"] += 1
-            yield f"event: done\ndata: {json.dumps({'report': report})}\n\n"
+            saved = await pgn_reviews.publish(db, review_key, report) if review_key else None
+            yield done(saved["report"] if saved else report, saved)
         except Exception as exc:
             yield f"event: error\ndata: {json.dumps({'error': str(exc)})}\n\n"
         finally:
@@ -2453,8 +2470,21 @@ async def analyze_game_sse(req: AnalyzeRequest):
                 _live_progress.pop(key)
             STATS["queueWaiting"] = max(0, STATS["queueWaiting"] - 1)
 
+    async def import_events():
+        key = pgn_reviews.key(req.mode, start_fen, uci_moves_all, white_rating, black_rating)
+        # A waiting paste rechecks Mongo after the previous search finishes or is cancelled.
+        async with pgn_reviews.lock(key):
+            db = await pool_database()
+            saved = await pgn_reviews.get(db, key)
+            if saved:
+                yield done(saved["report"], saved, cached=True)
+                return
+            async with aclosing(fresh_events(db, key)) as events:
+                async for event in events:
+                    yield event
+
     return StreamingResponse(
-        with_keepalive(event_stream()),
+        with_keepalive(import_events() if req.gameId == "custom" else fresh_events()),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -2468,4 +2498,4 @@ async def analyze_import(game, mode):
                                                  whiteRating=game["whiteRating"], blackRating=game["blackRating"]))
 
 
-register_analyst(app, _HISTORY_KEY, pool_database, analyze_import, REVIEW_MODES)
+register_analyst(app, _HISTORY_KEY, pool_database, analyze_import, pgn_reviews)
