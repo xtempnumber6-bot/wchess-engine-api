@@ -356,7 +356,7 @@ _history_configured = False
 
 def _history_summary(row):
     visible = ("id gameType whiteId blackId whiteName blackName whiteRating blackRating "
-               "whiteDelta blackDelta baseTimeSec incrementSec rated status winner turn "
+               "whiteDelta blackDelta baseTimeSec incrementSec rated status winner drawReason turn "
                "creatorId createdAt updatedAt version").split()
     summary = {k: row.get(k) for k in visible}
     ids = {row.get("whiteId"), row.get("blackId")}
