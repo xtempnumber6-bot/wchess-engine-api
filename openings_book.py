@@ -709,6 +709,15 @@ def load_book():
     return list(repertoire.items()), positions
 
 
+def load_review_book():
+    # The live bot uses the original move list, including its candidate order.
+    repertoire, positions = load_book()
+    with gzip.open(BOOK_FILE.with_name("review_openings.json.gz"), "rt", encoding="utf8") as f:
+        supplement, common = json.load(f)
+    positions.update(supplement)
+    return repertoire, positions, common
+
+
 def build_book(directory=None):
     lines, positions = {}, {}
 

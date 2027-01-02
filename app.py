@@ -6,6 +6,7 @@ import json
 import math
 import os
 import random
+import re
 import shutil
 import time
 from collections import OrderedDict
@@ -39,7 +40,7 @@ except ImportError:
     MongoClient = None
     UpdateOne = None
 
-from openings_book import load_book
+from openings_book import load_review_book
 from engine_pool import EnginePool
 from analyst import PgnReviews, REVIEW_TTL, register_analyst
 
@@ -113,13 +114,17 @@ REVIEW_DEPTH = 19
 CRITICAL_DEPTH = 21
 REVIEW_MODES = {"fast": (14, 16), "medium": (16, 18), "deep": (REVIEW_DEPTH, CRITICAL_DEPTH)}
 GRADING_VERSION = 2
-pgn_reviews = PgnReviews(REVIEW_MODES, GRADING_VERSION)
+# New imports should not reuse a report graded with an older opening index.
+BOOK_EDITION = 2
+pgn_reviews = PgnReviews(REVIEW_MODES, (GRADING_VERSION, BOOK_EDITION))
 MISTAKE_LOSS = 8.0
 GREAT_GAP = 8.0
 BLUNDER_LOSS = 25.0
 pool = EnginePool(os.getenv("RENDER_EXTERNAL_URL", "") if os.getenv("WCHESS_POOL", "1") == "1" else "",
                   REVIEW_DEPTH, CRITICAL_DEPTH, allowed_depths={d for pair in REVIEW_MODES.values() for d in pair})
-OPENINGS, BOOK_POSITIONS = load_book()
+OPENINGS, BOOK_POSITIONS, COMMON_OPENINGS = load_review_book()
+EARLY_PLIES = 10  # five full moves
+NAMED_OPENINGS = sum(bool(row[1]) for row in BOOK_POSITIONS.values())
 MAX_BOOK_PLY = max(item[0] for item in BOOK_POSITIONS.values())
 
 # ---------------------------------------------------------------------------
@@ -731,19 +736,37 @@ async def on_shutdown():
 # Chess Notation, Terminal Checks, Opening Book & Evaluation Math
 # ---------------------------------------------------------------------------
 
+def opening_label(name, sans):
+    # Some ECO labels quote the source move order. Keep the variation name
+    # but omit that notation when this game reached it by transposition.
+    match = re.search(r"[:,] +(\d+)(\.{1,3})\s*", name)
+    if match:
+        start = 2 * (int(match[1]) - 1) + int(match[2] == "...")
+        quoted = re.sub(r"\d+\.+", "", name[match.end():]).split()
+        if quoted and sans[start:start + len(quoted)] != quoted:
+            return name[:match.start()]
+    return name
+
+
 def detect_opening(moves: List[str]) -> Tuple[str, int]:
     """Identify transpositions, but never award book credit across an unknown move or loop."""
     board = chess.Board()
     name, book_plies = "", 0
+    sans = []
     for ply, uci in enumerate(moves[:MAX_BOOK_PLY], 1):
-        board.push_uci(uci)
-        hit = BOOK_POSITIONS.get(board.epd())
-        if hit is None or hit[0] != ply:
+        sans.append(board.san_and_push(board.parse_uci(uci)))
+        if board.is_repetition(2):
+            break
+        key = board.epd()
+        hit = BOOK_POSITIONS.get(key)
+        if hit and hit[0] == ply:
+            if hit[1]:
+                name = opening_label(hit[1], sans)
+        elif ply > EARLY_PLIES or COMMON_OPENINGS.get(key) != ply:
             continue
+        # Frequent continuations can extend the line, never invent a name.
         if book_plies == ply - 1:
             book_plies = ply
-        if hit[1]:
-            name = hit[1]
     return name, book_plies
 
 
@@ -1369,10 +1392,25 @@ def grade_move(ply: int, boards: List[chess.Board], parsed_moves: List[chess.Mov
 
     if mate or forced:
         return grade("best")
-    if opening_name and ply <= opening_plies and drop < 5:
-        return grade("book")
-
     captured = capture_value(board, move)
+    if opening_name and ply <= opening_plies:
+        if drop < 5:
+            return grade("book")
+        # A documented early gambit can trade a pawn for play. Keep the
+        # measured loss and the engine line, even when the label is Book.
+        if (ply <= EARLY_PLIES and end >= 40 and start < 70 and drop < 15
+                and before.get("whiteMate") is None and after.get("whiteMate") is None
+                and not hangs_material(played, after, captured)):
+            if drop < MISTAKE_LOSS:
+                return grade("book")
+            hit = BOOK_POSITIONS.get(played.epd())
+            reply = after.get("bestMove", "")
+            if (hit and hit[0] == ply and "gambit" in hit[1].casefold()
+                    and board.piece_type_at(move.from_square) == chess.PAWN
+                    and legal_pv_head(played, reply)
+                    and capture_value(played, chess.Move.from_uci(reply)) == 1):
+                return grade("book")
+
     only_win = top and gap is not None and end >= 65 and start - gap <= 55 and gap >= 10
     if (not rejected_brilliant and ply + ply_offset > 4 and end >= 50 and drop <= 2
             and (gap is None or gap >= 3.5) and (start < 88 or only_win)):
@@ -1441,7 +1479,7 @@ def is_critical_move(grade: str, before: Dict[str, Any], after: Dict[str, Any]) 
     # Recheck conflicting independent searches even if the played move was
     # first choice (and therefore assigned zero loss during initial grading).
     swing = abs(start - win_prob_white(after["whiteCp"], after["whiteMate"]))
-    return swing >= 10 or (grade == "inaccuracy" and swing >= MISTAKE_LOSS - 1)
+    return swing >= 10 or (grade in ("inaccuracy", "book") and swing >= MISTAKE_LOSS - 1)
 
 
 async def verify_brilliant_candidates(
@@ -1538,6 +1576,7 @@ def build_final_report(
     # Pre-convert PV UCI lines to clean SAN for UI display
     pv_san_list = [pv_uci_to_san(boards[idx], ev.get("pv", ""), max_moves=8) for idx, ev in enumerate(evals)]
 
+    current_opening = ""
     for i in range(total_plies):
         ply = i + 1
         board_before = boards[i]
@@ -1572,8 +1611,14 @@ def build_final_report(
         # Clean SAN Coach Explanation
         eval_str = format_eval_text(after["whiteCp"], after["whiteMate"])
         better_label = best_before_san or best_before
+        if ply <= opening_plies:
+            hit = BOOK_POSITIONS.get(board_after.epd())
+            if hit and hit[0] == ply and hit[1]:
+                current_opening = opening_label(hit[1], san_moves[:ply])
         if cls == "book" and opening:
-            coach_msg = f"{opening}."
+            coach_msg = f"{current_opening or opening}."
+            if wp_loss >= 5 and better_label:
+                coach_msg += f" Stockfish prefers {better_label}."
         elif cls == "brilliant":
             coach_msg = sacrifice_coach(board_after, grade.acceptance)
         elif cls == "great":
@@ -1743,8 +1788,9 @@ async def health():
         "pgnCacheDays": REVIEW_TTL.days,
         "criticalDepth": CRITICAL_DEPTH,
         "gradingVersion": GRADING_VERSION,
-        "openingsLoaded": len(OPENINGS),
-        "openingPositions": len(BOOK_POSITIONS),
+        "openingsLoaded": NAMED_OPENINGS,
+        "openingPositions": len(BOOK_POSITIONS) + len(COMMON_OPENINGS),
+        "openingEdition": BOOK_EDITION,
         "cacheSize": len(fen_cache),
         "ttsCacheSize": len(tts_cache),
         "avatarCacheSize": len(avatar_cache),
